@@ -5204,7 +5204,7 @@ async function analyzeCurrentPage() {
   const detectionError = document.getElementById('detectionError');
   if (detectionError) detectionError.hidden = true;
   // Warm antwortet der GPU-Dienst in ~2 s; dauert es länger, startet er meist gerade
-  // (Kaltstart ~30 s) — dann sagen, dass das normal ist, statt still zu warten.
+  // (Kaltstart ~30 s, ohne Image-Cache ~1:40 min) — dann sagen, dass das normal ist.
   const waitHint = document.getElementById('detectionWaitHint');
   const waitHintTimer = setTimeout(() => { if (waitHint) waitHint.hidden = false; }, 6000);
 

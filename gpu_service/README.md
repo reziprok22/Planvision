@@ -31,14 +31,14 @@ Repo-Root: der Ordner, in dem `.git` liegt.
 `<PROJECT_ID>` = Verda-Projekt-ID (steht in Verda bei der Container Registry).
 
 ```bash
-docker build -f gpu_service/Dockerfile -t vccr.io/<PROJECT_ID>/planli-fasterrcnn:v1 .
+docker build -f gpu_service/Dockerfile -t vccr.io/<PROJECT_ID>/planli-fasterrcnn:v3 .
 ```
 
 Optional lokal testen (braucht `nvidia-container-toolkit` für `--gpus`, sonst läuft es auf CPU).
 Port 8001, weil auf 8000 meist der Django-Dev-Server läuft (der antwortet sonst mit 404):
 
 ```bash
-docker run --rm -p 8001:8000 --gpus all vccr.io/<PROJECT_ID>/planli-fasterrcnn:v1
+docker run --rm -p 8001:8000 --gpus all vccr.io/<PROJECT_ID>/planli-fasterrcnn:v3
 python3 gpu_service/test_endpoint.py http://localhost:8001 <seite.jpg>
 ```
 
@@ -53,9 +53,11 @@ unset VCR_SECRET
 
 # schon gebautes Image (z.B. noch mit ghcr-Tag) nur umtaggen, kein Neubau nötig:
 # docker tag ghcr.io/reziprok22/planli-fasterrcnn:v1 vccr.io/<PROJECT_ID>/planli-fasterrcnn:v1
-docker push vccr.io/<PROJECT_ID>/planli-fasterrcnn:v1
+
+docker push vccr.io/<PROJECT_ID>/planli-fasterrcnn:v3
 ```
 
+**Danach ins verda Container gehen und Image wechseln**
 Für jede neue Version das Tag hochzählen (`v2`, …), nicht `latest` überschreiben: so weiss man,
 was in Verda läuft, und kann zurückwechseln.
 
@@ -64,7 +66,7 @@ was in Verda läuft, und kann zurückwechseln.
 | Feld                        | Wert                                                                                                    |
 | --------------------------- | ------------------------------------------------------------------------------------------------------- |
 | **Image settings**          |                                                                                                         |
-| Container image             | `vccr.io/<PROJECT_ID>/planli-fasterrcnn:v1`                                                             |
+| Container image             | `vccr.io/<PROJECT_ID>/planli-fasterrcnn:v3` (v1 = altes pytorch-Basis-Image, zum Zurückwechseln)        |
 | Registry credentials        | die Verda-Registry-Credentials                                                                          |
 | Image caching               | **an** (geht nur für die Verda-Registry und öffentliche Docker-Hub-Images, nicht für ghcr)              |
 | **Container configuration** |                                                                                                         |
@@ -116,6 +118,38 @@ aussagekräftig ist der zweite Kaltstart.
 Ein Kaltstart kostet also ~26 s Wartezeit — deutlich unter dem 300-s-Timeout, Planli kann den
 Dienst synchron aufrufen. Das UI sollte die Wartezeit trotzdem anzeigen („GPU startet …“).
 
+Ohne Cache (anderer Knoten, Cache verworfen) zieht Verda das ganze Image — am 22.10.2026 trotz
+eingeschaltetem Caching ~3 min. Dagegen hilft nur ein kleineres Image:
+
+**v2/v3 (22.10.2026): `python:3.12-slim` + torch-CUDA-Wheels statt `pytorch/pytorch`-Basis**,
+dazu entfernt: triton (nur `torch.compile`), cusolver (nur `torch.linalg`), `libcudnn_adv`
+(RNN/Attention), torch-Header. Download **4.65 → 3.82 GB**, entpackt ~8.4 → ~6.3 GB.
+Lokal auf der RTX 2070 geprüft: Boxen und Scores bitgleich zu v1, gleich schnell.
+v2 hatte die `__pycache__` gelöscht — Python kompilierte torch dann bei jedem Start neu
+(Import 7 s statt 3 s). v3 erzeugt die `.pyc` beim Bauen (`compileall`), Import 2.8 s.
+
+| Messung Verda (Events des Deployments) | Pull ohne Cache   | Pull mit Cache |
+| -------------------------------------- | ----------------- | -------------- |
+| v1                                     | 2:02 min          | 0 s („already cached“), Container nach 8 s |
+| v2                                     | 1:40 min          | —              |
+| v3                                     | **1:31 min** (Scale-up bis Container läuft 1:39 statt 2:07) | — |
+
+| Inhalt v3 (entpackt)                                              | Grösse  |
+| ----------------------------------------------------------------- | ------- |
+| torch/lib (Kernels für alle GPU-Generationen)                     | 1.6 GB  |
+| cuBLAS + cuDNN (werden wirklich gebraucht)                        | 1.6 GB  |
+| nccl, cusparseLt, cusparse, cufft, nvshmem, curand, nvrtc         | 2.0 GB  |
+| Rest (Python, OpenCV, numpy, Modell 173 MB)                       | ~0.5 GB |
+
+Die mittlere Zeile ruft Faster R-CNN nie auf, `libtorch_cuda.so` ist aber fest dagegen gelinkt —
+löscht man sie, startet torch nicht (`ImportError: libnccl.so.2`). Lokal ohne Docker-GPU-Runtime
+testen: `--device /dev/nvidia0 --device /dev/nvidiactl --device /dev/nvidia-uvm` plus die
+Host-Treiberbibliotheken (`libcuda.so.1`, `libnvidia-ptxjitcompiler.so.1`, `libnvidia-gpucomp.so.*`,
+`libnvidia-nvvm.so.4`) per `-v` einbinden.
+
 Offen / Ideen:
-x - Fallback aufs alte CPU-Modell, falls Verda nicht antwortet. Verworfen, altes CPU-Modell ist zu schlecht. 
-- schlankeres Basis-Image (Python-slim + CUDA-Wheels) würde den Kaltstart weiter senken, lohnt erst bei Bedarf
+x - Fallback aufs alte CPU-Modell, falls Verda nicht antwortet. Verworfen, altes CPU-Modell ist zu schlecht.
+x - schlankeres Basis-Image: erledigt (v2/v3)
+- zstd- statt gzip-Kompression der Layer (`docker buildx build --output type=image,compression=zstd,push=true …`) — entpackt schneller; ob Verda das annimmt, ungeprüft
+- die nie benutzten, aber gelinkten Bibliotheken durch Stub-Bibliotheken ersetzen (~1.5 GB) — gebastelt, bei jedem torch-Update neu zu prüfen
+- grosser Schritt: Export nach ONNX Runtime/TensorRT ohne torch (Image ~2–3 GB), Boxen müssten neu gegen v1 geprüft werden

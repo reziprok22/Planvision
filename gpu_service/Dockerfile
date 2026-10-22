@@ -1,23 +1,44 @@
 # GPU-Dienst Fenstererkennung — Build aus dem Repo-Root (Kontext = Repo, siehe README):
-#   docker build -f gpu_service/Dockerfile -t vccr.io/<PROJECT_ID>/planli-fasterrcnn:v1 .
+#   docker build -f gpu_service/Dockerfile -t vccr.io/<PROJECT_ID>/planli-fasterrcnn:v3 .
 # Welche Dateien in den Kontext dürfen, regelt gpu_service/Dockerfile.dockerignore.
+#
+# Schlank statt pytorch/pytorch-Basis (v1, 13.1 GB): python-slim + die offiziellen
+# torch-CUDA-Wheels, die cuDNN/cuBLAS & Co. als pip-Pakete mitbringen. Den Treiber stellt
+# der Verda-Knoten (R580), ein CUDA-Basis-Image braucht es nicht. Kaltstart ohne Image-Cache
+# hängt direkt an der Grösse (siehe README, Abschnitt 6).
 
-# Gleiche Torch-Version wie beim Training (2.10 / CUDA 12.8); Verda-Knoten haben Treiber R580
-FROM pytorch/pytorch:2.10.0-cuda12.8-cudnn9-runtime
+# --- Stufe 1: installieren und ausmisten (Löschen spart nur, wenn es nicht im Endimage landet)
+FROM python:3.12-slim AS build
 
-# PIP_BREAK_SYSTEM_PACKAGES: das Basis-Image nutzt Ubuntus System-Python (PEP 668,
-# „externally-managed-environment“) — im Container gibt es kein OS-Python zu schützen
+ENV PIP_NO_CACHE_DIR=1
+RUN python -m venv /venv
+# Gleiche Torch-Version wie beim Training (2.10 / CUDA 12.8)
+RUN /venv/bin/pip install torch==2.10.0 torchvision==0.25.0 \
+        --index-url https://download.pytorch.org/whl/cu128
+COPY gpu_service/requirements.txt .
+RUN /venv/bin/pip install -r requirements.txt
+
+# Nur für torch.compile, RNN/Attention bzw. lineare Algebra (cusolver lädt torch erst bei
+# torch.linalg nach) — Faster R-CNN braucht nichts davon; geprüft: Boxen/Scores bitgleich.
+# Die übrigen nvidia-*-Pakete (nccl, cufft, cusparseLt, nvshmem …) sind fest gegen
+# libtorch_cuda gelinkt — ohne sie startet torch nicht, auch wenn wir sie nie aufrufen.
+RUN /venv/bin/pip uninstall -y triton \
+ && rm -r /venv/lib/python3.12/site-packages/nvidia/cusolver \
+ && rm /venv/lib/python3.12/site-packages/nvidia/cudnn/lib/libcudnn_adv.so.9 \
+ && rm -rf /venv/lib/python3.12/site-packages/torch/include
+# .pyc vorab erzeugen: sonst kompiliert Python torch bei jedem Kaltstart neu (+4 s beim Import).
+# unchecked-hash = ohne Abgleich mit dem Zeitstempel der .py, die Dateien ändern sich im Image nie
+RUN /venv/bin/python -m compileall -q -j0 --invalidation-mode unchecked-hash /venv/lib/python3.12/site-packages
+
+# --- Stufe 2: Laufzeit
+FROM python:3.12-slim
+
 ENV PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
-    PIP_BREAK_SYSTEM_PACKAGES=1 \
+    PATH=/venv/bin:$PATH \
     MODEL_PATH=/app/model.pth
 
+COPY --from=build /venv /venv
 WORKDIR /app
-
-COPY gpu_service/requirements.txt .
-RUN pip install -r requirements.txt
-# torchvision liegt im Basis-Image; falls nicht, passend zu torch 2.10 nachziehen
-RUN python -c "import torchvision" || pip install torchvision==0.25.0
 
 # Modell zuerst (ändert selten) → Code-Änderungen bauen nur die letzten Layer neu
 COPY fasterrcnn_model/v3_tiled.pth /app/model.pth

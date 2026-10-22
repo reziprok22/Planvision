@@ -24,12 +24,15 @@ logger = logging.getLogger(__name__)
 # dafür weder torch noch eine Modelldatei. Fällt der Dienst aus, bekommt der
 # Nutzer einen Hinweis (DetectionUnavailable → 503 in analyze_page).
 # Ohne URL (Entwicklung) rechnet das Kachel-Modell unter MODEL_PATH lokal.
-# Kaltstart gemessen 28 s, warm ~2 s pro Seite. Timeout 60 s = gut doppelte
-# Reserve zum Kaltstart; länger lässt den Nutzer bei einem Verda-Engpass nur
-# länger auf den Hinweis warten (und muss ohnehin unter gunicorns 300 s bleiben).
+# Warm ~2 s pro Seite. Kaltstart mit Image-Cache ~30 s, ohne Cache (anderer
+# Knoten) zieht Verda das ganze Image: Container läuft erst nach ~1:40 min
+# (v3, gemessen 23.10.2026). Bis dahin stand hier 60 s — ohne Cache brach die
+# Erkennung also ab, und der Cooldown sagte den nächsten Versuch auch noch ab.
+# 180 s deckt das mit Reserve und bleibt unter gunicorns 300 s; bei einem echten
+# Ausfall wartet dafür die erste Anfrage länger auf den Hinweis.
 GPU_SERVICE_URL = os.environ.get('GPU_SERVICE_URL', '').rstrip('/')
 GPU_SERVICE_KEY = os.environ.get('GPU_SERVICE_KEY', '')
-GPU_SERVICE_TIMEOUT = float(os.environ.get('GPU_SERVICE_TIMEOUT', 60))
+GPU_SERVICE_TIMEOUT = float(os.environ.get('GPU_SERVICE_TIMEOUT', 180))
 # Nach einem Fehler den Dienst so lange überspringen — sonst wartete bei einem
 # Ausfall jede Analyse erst den vollen Timeout ab (pro gunicorn-Worker). Kurz
 # gehalten, weil es keinen Rückfall gibt: so lange sieht jeder nur den Hinweis.

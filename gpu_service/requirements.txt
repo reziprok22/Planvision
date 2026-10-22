@@ -1,4 +1,4 @@
-# torch/torchvision kommen aus dem Basis-Image
+# torch/torchvision installiert das Dockerfile vorab aus dem CUDA-Index (cu128)
 fastapi==0.115.12
 uvicorn==0.34.2
 opencv-python-headless==4.11.0.86
