@@ -133,6 +133,8 @@ v2 hatte die `__pycache__` gelöscht — Python kompilierte torch dann bei jedem
 | v1                                     | 2:02 min          | 0 s („already cached“), Container nach 8 s |
 | v2                                     | 1:40 min          | —              |
 | v3                                     | **1:31 min** (Scale-up bis Container läuft 1:39 statt 2:07) | — |
+| v3 (24.10.2026, zweite Messung)        | 1:44 min (Scale-up bis Container läuft 1:48) | — |
+| v3-zstd (24.10.2026, Abschnitt 7)      | 1:41 min (Scale-up bis Container läuft 1:45) | — |
 
 | Inhalt v3 (entpackt)                                              | Grösse  |
 | ----------------------------------------------------------------- | ------- |
@@ -150,6 +152,59 @@ Host-Treiberbibliotheken (`libcuda.so.1`, `libnvidia-ptxjitcompiler.so.1`, `libn
 Offen / Ideen:
 x - Fallback aufs alte CPU-Modell, falls Verda nicht antwortet. Verworfen, altes CPU-Modell ist zu schlecht.
 x - schlankeres Basis-Image: erledigt (v2/v3)
-- zstd- statt gzip-Kompression der Layer (`docker buildx build --output type=image,compression=zstd,push=true …`) — entpackt schneller; ob Verda das annimmt, ungeprüft
+x - zstd- statt gzip-Kompression der Layer: probiert, kein Gewinn (Abschnitt 7)
+- `/venv` auf die persistente Scratch-Disk (`/data`) statt ins Image: Image ~300 MB, Pull praktisch weg; offen, wie schnell `import torch` vom Netzwerkspeicher liest
 - die nie benutzten, aber gelinkten Bibliotheken durch Stub-Bibliotheken ersetzen (~1.5 GB) — gebastelt, bei jedem torch-Update neu zu prüfen
 - grosser Schritt: Export nach ONNX Runtime/TensorRT ohne torch (Image ~2–3 GB), Boxen müssten neu gegen v1 geprüft werden
+
+## 7. Versuch: zstd-Kompression (24.10.2026) — kein Gewinn
+
+**Ergebnis**: Verda nimmt zstd an, alle Layer `…tar+zstd`, Download 3.20 statt 3.82 GB. Pull ohne
+Cache aber **1:41 min** statt 1:44 min (gzip, gleicher Tag) — im Rauschen, v3 gzip lag am 23.10.
+sogar bei 1:31. Weder Grösse noch Entpacken sind also der Engpass, sondern der Durchsatz
+Registry → Knoten (~32 MB/s) bzw. etwas Festes pro Pull. Daher bleibt `v3` (gzip) in Produktion;
+der nächste Kandidat ist, den Pull ganz zu vermeiden (Scratch-Disk, siehe Ideen in Abschnitt 6).
+
+
+Docker komprimiert die Layer standardmässig mit gzip. zstd entpackt um ein Vielfaches schneller,
+und der Kaltstart ohne Cache ist Download **plus** Entpacken von ~6.3 GB (v3: Pull 1:31–1:44 min
+bei 3.82 GB, also nur ~40 MB/s — das spricht dafür, dass das Entpacken mitbremst). Inhalt des
+Images bleibt identisch, nur die Verpackung ändert sich.
+
+Der Standard-Builder (`docker`-Treiber) kann die Kompression nicht wählen, dafür einmalig einen
+`docker-container`-Builder anlegen:
+
+```bash
+docker buildx create --name zstd-builder --driver docker-container --use
+```
+
+Bauen und direkt pushen (eigenes Tag, damit v3 zum Zurückwechseln bleibt). `force-compression`
+ist nötig, sonst bleiben aus dem Cache übernommene Layer gzip; zstd braucht OCI-Mediatypes:
+
+```bash
+docker buildx build -f gpu_service/Dockerfile \
+  --output type=image,name=vccr.io/<PROJECT_ID>/planli-fasterrcnn:v3-zstd,push=true,compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true \
+  .
+```
+
+Das Image landet dabei **nicht** im lokalen `docker images` (der Container-Builder pusht direkt).
+Login bei `vccr.io` wie in Abschnitt 2 vorher. Prüfen, ob die Layer wirklich zstd sind:
+
+```bash
+docker buildx imagetools inspect --raw vccr.io/<PROJECT_ID>/planli-fasterrcnn:v3-zstd
+# Manifest-Digest aus der Ausgabe nehmen, falls ein Index kommt, dann:
+docker buildx imagetools inspect --raw vccr.io/<PROJECT_ID>/planli-fasterrcnn:v3-zstd@sha256:<digest>
+# Layer-mediaType muss application/vnd.oci.image.layer.v1.tar+zstd sein
+```
+
+Messen:
+1. In Verda das Image auf `v3-zstd` umstellen. Ein neues Tag ist garantiert nicht im Cache, der
+   erste Start ist also genau die Messung „Pull ohne Cache“.
+2. Nach dem Scale-down (> 30 min Pause) einen Aufruf auslösen, z.B. mit
+   `gpu_service/test_endpoint.py` (Abschnitt 5), und in den Events Pulling → Pulled ablesen.
+3. Vergleich: v3 gzip 1:31 min (23.10.) bzw. 1:44 min (24.10.).
+4. Scheitert der Pull (Events zeigen einen Fehler zum Mediatype/Manifest), nimmt Verda zstd nicht an
+   → zurück auf `v3`.
+
+Gewinnt zstd, beim nächsten Image einfach mit diesem Befehl statt `docker build` + `docker push`
+bauen und Abschnitt 2 entsprechend umschreiben.
