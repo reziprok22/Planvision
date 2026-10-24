@@ -71,7 +71,11 @@ let pageIdSeq = 0;
 // export always fetch the right source page. `id` is the stable identity used
 // everywhere else (pageCanvasData, pageSettings) — see CLAUDE.md "Seiten-Management".
 // `name` is optional: a user-given page title ("Grundriss EG"); absent = "Seite N".
-let pageManifest = []; // [{ id, imageUrl, sourcePdfIndex, sourcePageIndex, width_mm, height_mm, name? }]
+// `rotation` is optional: the user's clockwise turn (90/180/270) relative to the
+// server render of the source page; absent = 0. imageUrl, width_mm/height_mm and
+// the saved pages/ JPG are already in the turned orientation — only the server
+// render (analysis) and the source PDF page (export) still need the turn applied.
+let pageManifest = []; // [{ id, imageUrl, sourcePdfIndex, sourcePageIndex, width_mm, height_mm, name?, rotation? }]
 
 export function resetPdfState() {
   pdfSessionId = null;
@@ -269,6 +273,66 @@ export function renamePageInManifest(id, name) {
  */
 export function getPageTitle(entry, position) {
   return entry?.name || `Seite ${position}`;
+}
+
+/**
+ * Turn a page 90° clockwise (Seite drehen, nur Seiten ohne Inhalt — siehe
+ * handlePageAction in main.js). Replaces imageUrl with a turned copy and swaps
+ * the page format. Returns true on success.
+ *
+ * Always turns from the same base image instead of the last turned one: every
+ * JPEG re-encode costs a little quality. `_base` lives in memory only (not
+ * saved); after opening a project the loaded, possibly turned image is the base.
+ */
+export async function rotatePageInManifest(id) {
+  const entry = pageManifest.find(e => e.id === id);
+  if (!entry) return false;
+  const rotation = ((entry.rotation || 0) + 90) % 360;
+  const base = entry._base || { url: entry.imageUrl, rotation: entry.rotation || 0 };
+  const turn = (rotation - base.rotation + 360) % 360;
+  const url = turn === 0 ? base.url : await rotatedImageUrl(base.url, turn);
+
+  const oldUrl = entry.imageUrl;
+  entry._base = base;
+  entry.imageUrl = url;
+  if (rotation) entry.rotation = rotation;
+  else delete entry.rotation;
+  [entry.width_mm, entry.height_mm] = [entry.height_mm, entry.width_mm];
+  const s = pageSettings[id];
+  if (s) [s.format_width, s.format_height] = [s.format_height, s.format_width];
+
+  // Zwischenstufe einer früheren Drehung freigeben, sofern keine Seite sie mehr zeigt
+  // (Duplikate teilen sich die URL)
+  if (oldUrl !== base.url && oldUrl?.startsWith('blob:') && !pageManifest.some(e => e.imageUrl === oldUrl)) {
+    URL.revokeObjectURL(oldUrl);
+  }
+  return true;
+}
+
+/**
+ * JPEG copy of an image turned clockwise by 90/180/270°, as blob: URL. The
+ * translate/rotate pairs map pixels exactly (no half-pixel offset → no
+ * resampling blur on odd sizes).
+ */
+async function rotatedImageUrl(url, turn) {
+  const blob = await (await fetch(url)).blob();
+  const bmp = await createImageBitmap(blob);
+  const swap = turn !== 180;
+  const c = document.createElement('canvas');
+  c.width  = swap ? bmp.height : bmp.width;
+  c.height = swap ? bmp.width  : bmp.height;
+  const ctx = c.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+  if (turn === 90)       ctx.translate(c.width, 0);
+  else if (turn === 180) ctx.translate(c.width, c.height);
+  else                   ctx.translate(0, c.height);
+  ctx.rotate(turn * Math.PI / 180);
+  ctx.drawImage(bmp, 0, 0);
+  bmp.close();
+  const out = await new Promise((resolve, reject) =>
+    c.toBlob(b => b ? resolve(b) : reject(new Error('Seite konnte nicht gedreht werden.')), 'image/jpeg', 0.85));
+  c.width = c.height = 0; // Bitmap-Speicher sofort freigeben (A0 ≈ 140 MB)
+  return URL.createObjectURL(out);
 }
 
 /** Delete the entry with the given id. Refuses to delete the last remaining page. */

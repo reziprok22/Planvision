@@ -434,7 +434,7 @@ class ResetTrialsCommandTests(TestCase):
         self.assertEqual(subscription_for(u).trial_ends, before)
 
 
-def _pdf(page_widths_pt, height_pt=800):
+def _pdf(page_widths_pt, height_pt=800, rotate=0):
     """Minimale mehrseitige PDF ohne Fremdbibliothek. Unterschiedliche
     Seitenbreiten machen die Render-Reihenfolge am Ergebnis überprüfbar."""
     objs, out = [], bytearray(b'%PDF-1.4\n')
@@ -448,7 +448,7 @@ def _pdf(page_widths_pt, height_pt=800):
     add(f'<< /Type /Pages /Count {len(page_widths_pt)} /Kids [{kids}] >>'.encode())
     for w in page_widths_pt:
         stream = f'1 w 10 10 m {w - 10} {height_pt - 10} l S'.encode()
-        add(f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {height_pt}] '
+        add(f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {height_pt}] /Rotate {rotate} '
             f'/Contents {len(objs) + 2} 0 R >>'.encode())
         add(f'<< /Length {len(stream)} >>\nstream\n'.encode() + stream + b'\nendstream')
 
@@ -498,6 +498,16 @@ class PdfRenderTests(TestCase):
         self.assertEqual([n for n in names if n.startswith('page_2_')], ['page_2_1.jpg'])
         # Das Render-Temp-Verzeichnis darf nichts zurücklassen
         self.assertEqual([n for n in names if n.startswith('render_')], [])
+
+    def test_rotated_page_reports_displayed_size(self):
+        # /Rotate 90: pdftoppm rendert hochkant, die Mediabox ist quer — die
+        # gemeldete Grösse muss zum Bild passen, sonst stimmt der Massstab nicht
+        info = _convert_pdf_to_images(_pdf([1000], 500, rotate=90))
+        img_w, img_h = Image.open(info['local_image_paths'][0]).size
+        width_mm, height_mm = info['page_sizes'][0]
+        self.assertGreater(img_h, img_w)
+        self.assertGreater(height_mm, width_mm)
+        self.assertAlmostEqual(width_mm, 500 * 0.352778, places=1)
 
     def test_oversized_page_is_rejected_before_rendering(self):
         with self.assertRaises(PdfTooLargeError):
@@ -950,6 +960,35 @@ class GpuServiceTests(TestCase):
             resp = self.client.post('/analyze_page', {'session_id': str(project.id), 'page': 1})
         self.assertEqual(resp.status_code, 503)
         self.assertIn('nicht verfügbar', resp.json()['error'])
+
+    def test_analyze_page_rotates_image_for_rotated_page(self):
+        # Vom Nutzer gedrehte Seite: der Dienst muss das Bild so sehen wie der Canvas
+        user = User.objects.create_user('rot@example.com', password='pw')
+        self.client.force_login(user)
+        project = Project.objects.create(user=user, original_filename='plan.pdf')
+        uploads = settings.PROJECTS_DIR / str(project.id) / 'uploads'
+        uploads.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, settings.PROJECTS_DIR / str(project.id), True)
+        img = Image.new('RGB', (40, 20), 'white')
+        img.putpixel((0, 0), (0, 0, 0))  # schwarze Ecke oben links
+        img.save(uploads / 'page_1_1.jpg', quality=100)
+
+        sent = {}
+        def fake_predict(image_bytes, **kw):
+            sent['img'] = Image.open(BytesIO(image_bytes)).convert('L')
+            return self.mh.np.zeros((0, 4)), [], [], []
+        with mock.patch('core.views.predict_image', side_effect=fake_predict):
+            resp = self.client.post('/analyze_page', {
+                'session_id': str(project.id), 'page': 1, 'rotation': 90})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(sent['img'].size, (20, 40))
+        # 90° im Uhrzeigersinn: oben links wandert nach oben rechts
+        self.assertLess(sent['img'].getpixel((19, 0)), 128)
+        self.assertGreater(sent['img'].getpixel((0, 0)), 128)
+
+        resp = self.client.post('/analyze_page', {
+            'session_id': str(project.id), 'page': 1, 'rotation': 45})
+        self.assertEqual(resp.status_code, 400)
 
     def test_warm_up_pings_health_once_per_interval(self):
         # Thread synchron laufen lassen, damit der Aufruf im Test sichtbar ist

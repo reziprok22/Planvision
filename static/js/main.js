@@ -45,6 +45,7 @@ import {
   movePageInManifest,
   movePageToIndex,
   renamePageInManifest,
+  rotatePageInManifest,
   warmUpDetection,
 } from './pdf-handler.js';
 import { setupProject, maybeLoadDemoProject } from './project.js';
@@ -60,6 +61,7 @@ import {
   setActivePageInList,
   setPageScaleInSidebar,
   setPageCountProvider,
+  setPageRotatableProvider,
   updatePageCountInList,
   getSessionId as getUploadSessionId,
   buildPageList as rebuildSidebarPageList
@@ -1641,6 +1643,19 @@ function sortSummaryItems(items) {
  * Number of annotations on a page: live from the canvas for the open page
  * (unless it is still loading), else from the stored page data.
  */
+/**
+ * Hat die Seite gezeichneten Inhalt (Annotationen, Bemassungen, Textfelder)?
+ * Solche Seiten lassen sich (noch) nicht drehen — ihre Geometrie müsste mit.
+ */
+function pageHasDrawnContent(pageId) {
+  if (canvas && canvasReady && pageId === currentPageId) {
+    return canvas.getObjects().some(obj =>
+      obj.objectType === 'annotation' || obj.objectType === 'dimension' || obj.objectType === 'textNote');
+  }
+  const d = pageCanvasData[pageId];
+  return !!(d?.canvas_annotations?.length || d?.canvas_dimensions?.length || d?.canvas_text_notes?.length);
+}
+
 function getPageAnnotationCount(pageId) {
   if (canvas && canvasReady && pageId === currentPageId) {
     return canvas.getObjects().filter(obj => obj.objectType === 'annotation').length;
@@ -5215,7 +5230,7 @@ function collectAllPagesCanvasData() {
     format: 'multi_page_canvas_v2',
     total_pages: manifest.length,
     pages: { ...pageCanvasData }, // Include all pages with data
-    page_manifest: manifest.map(({ id, sourcePdfIndex, sourcePageIndex, width_mm, height_mm, name }) => ({ id, sourcePdfIndex, sourcePageIndex, width_mm, height_mm, name })),
+    page_manifest: manifest.map(({ id, sourcePdfIndex, sourcePageIndex, width_mm, height_mm, name, rotation }) => ({ id, sourcePdfIndex, sourcePageIndex, width_mm, height_mm, name, rotation })),
     current_page_id: currentPageId,
     saved_at: new Date().toISOString()
   };
@@ -5269,6 +5284,8 @@ async function analyzeCurrentPage() {
     formData.append('session_id', sessionId);
     formData.append('page', analyzePageNum);
     formData.append('source_index', analyzeSourceIndex);
+    // Das Server-Render ist ungedreht; der Server dreht es wie den Canvas
+    formData.append('rotation', analyzeEntry?.rotation || 0);
     formData.append('format_width',  document.getElementById('formatWidth')?.value  || 210);
     formData.append('format_height', document.getElementById('formatHeight')?.value || 297);
     formData.append('dpi',           document.getElementById('dpi')?.value           || 150);
@@ -5717,6 +5734,11 @@ async function initApp() {
       return;
     }
 
+    if (action === 'rotate') {
+      rotatePage(pageId);
+      return;
+    }
+
     if (action === 'up' || action === 'down') {
       movePageInManifest(pageId, action === 'up' ? -1 : 1);
       setProjectDirty(true);
@@ -5731,6 +5753,45 @@ async function initApp() {
     }
   }
   
+  /**
+   * Seite 90° im Uhrzeigersinn drehen — nur ohne gezeichneten Inhalt (die
+   * Sidebar graut den Knopf sonst aus, hier nochmals geprüft). Nicht in der
+   * Undo-Historie, wie die übrigen Seiten-Aktionen.
+   */
+  let rotatingPageId = null;
+  async function rotatePage(pageId) {
+    if (READ_ONLY || rotatingPageId != null) return;
+    if (pageHasDrawnContent(pageId)) {
+      alert('Seiten mit Annotationen, Bemassungen oder Textfeldern können nicht gedreht werden.');
+      return;
+    }
+    rotatingPageId = pageId;
+    try {
+      if (!(await rotatePageInManifest(pageId))) return;
+    } catch (e) {
+      console.error('Seite drehen fehlgeschlagen:', e);
+      alert('Die Seite konnte nicht gedreht werden.');
+      return;
+    } finally {
+      rotatingPageId = null;
+    }
+    const data = pageCanvasData[pageId];
+    if (data) {
+      // Eine Legende ohne Annotationen lohnt kein Umrechnen — sie läge sonst
+      // womöglich ausserhalb der gedrehten Seite
+      data.legend_position = null;
+      [data.image_width, data.image_height] = [data.image_height, data.image_width];
+    }
+    setProjectDirty(true);
+    rebuildSidebarPageList();
+    if (pageId === currentPageId) {
+      // Neu laden: navigateToPageNoAnalysis sichert den Canvas nur beim echten
+      // Wechsel und überschreibt die eben getauschten Seiten-Einstellungen nicht
+      currentPageId = null;
+      navigateToPageNoAnalysis(pageId);
+    }
+  }
+
   // Editor is always active - setup canvas events when canvas is ready
   // Canvas events will be set up in initCanvas() when editor is active
   
@@ -6041,6 +6102,7 @@ async function initApp() {
   // Wire sidebar page actions: Duplizieren/Löschen/Reihenfolge
   setOnPageAction(handlePageAction);
   setPageCountProvider(getPageAnnotationCount);
+  setPageRotatableProvider(pageId => !READ_ONLY && !pageHasDrawnContent(pageId));
 
   // Wire "Fenster erkennen" button
 

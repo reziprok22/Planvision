@@ -10,6 +10,7 @@ import tempfile
 import zipfile
 
 from datetime import timedelta
+from io import BytesIO
 from collections import defaultdict
 
 from django.shortcuts import render
@@ -29,6 +30,7 @@ from accounts.models import subscription_for
 
 from pdf2image import convert_from_path
 from PyPDF2 import PdfReader
+from PIL import Image
 
 from model_handler import predict_image, warm_up, DetectionUnavailable
 
@@ -275,7 +277,13 @@ def _render_pdf(pdf_path, output_dir, project_id, source_index):
     page_sizes = []
     for page in pdf_reader.pages:
         media_box = page.mediabox
-        page_sizes.append((float(media_box.width) * 0.352778, float(media_box.height) * 0.352778))
+        width_mm, height_mm = float(media_box.width) * 0.352778, float(media_box.height) * 0.352778
+        # pdftoppm rendert eine Seite mit /Rotate 90/270 hochkant gedreht, die
+        # Mediabox bleibt aber ungedreht — ohne Tausch passte die Formatbreite
+        # (Massstab-Umrechnung im Frontend) nicht zur Bildbreite
+        if (page.rotation or 0) % 180:
+            width_mm, height_mm = height_mm, width_mm
+        page_sizes.append((width_mm, height_mm))
 
     _check_page_sizes(page_sizes)
 
@@ -471,6 +479,19 @@ def gpu_warmup(request):
     return JsonResponse({'warming': warm_up()})
 
 
+# Im Uhrzeigersinn — PIL dreht mit ROTATE_* gegen den Uhrzeigersinn
+_CLOCKWISE = {90: Image.Transpose.ROTATE_270, 180: Image.Transpose.ROTATE_180,
+              270: Image.Transpose.ROTATE_90}
+
+
+def _rotate_jpeg(image_bytes, rotation):
+    with Image.open(BytesIO(image_bytes)) as img:
+        rotated = img.transpose(_CLOCKWISE[rotation])
+    out = BytesIO()
+    rotated.save(out, format='JPEG', quality=95)
+    return out.getvalue()
+
+
 @require_POST
 def analyze_page(request):
     denied = _access_denied(request)
@@ -530,6 +551,15 @@ def analyze_page(request):
 
         with open(image_path, 'rb') as f:
             image_bytes = f.read()
+
+        # Vom Nutzer gedrehte Seite (page_manifest `rotation`): das Render hier
+        # liegt ungedreht, der Canvas zeigt es gedreht — die Boxen müssen in
+        # dessen Koordinaten zurückkommen
+        rotation = int(request.POST.get('rotation', 0) or 0) % 360
+        if rotation not in (0, 90, 180, 270):
+            return JsonResponse({'error': 'Ungültige Drehung.'}, status=400)
+        if rotation:
+            image_bytes = _rotate_jpeg(image_bytes, rotation)
 
         inference_start = time.time()
         try:

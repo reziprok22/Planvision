@@ -51,6 +51,9 @@ const STORE = { compression: 'STORE' };
 //       Quell-PDFs); `original.pdf` wird zu `sources/<index>.pdf` (1 = die
 //       ursprüngliche Datei). Der PDF-Export kopiert Seiten pro Eintrag aus
 //       der jeweils passenden Quelle (pdf-lib copyPages).
+//       Ohne Versionssprung ergänzt (fehlend = Standard): `name` (eigener
+//       Seitenname) und `rotation` (Nutzer-Drehung 90/180/270 im Uhrzeigersinn;
+//       pages/page_N.jpg und width_mm/height_mm sind bereits gedreht).
 //
 const CURRENT_VERSION = 3;
 

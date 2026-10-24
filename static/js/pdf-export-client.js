@@ -673,6 +673,12 @@ export async function exportAnnotatedPdfClient({ sourcePdfBlobs, pageImageUrls, 
         if (srcDoc) {
             // Vector-quality copy straight from the source PDF
             const [copiedPage] = await pdfDoc.copyPages(srcDoc, [entry.sourcePageIndex - 1]);
+            // Vom Nutzer gedrehte Seite: zur eigenen /Rotate der PDF-Seite addieren —
+            // makeDisplayTransform rechnet die Annotationen dann wie bei jeder
+            // gedrehten PDF-Seite zurück
+            if (entry.rotation) {
+                copiedPage.setRotation(degrees((copiedPage.getRotation().angle + entry.rotation) % 360));
+            }
             pdfDoc.addPage(copiedPage);
         } else {
             // No (usable) source PDF for this page — embed the rendered

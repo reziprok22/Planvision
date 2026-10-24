@@ -258,6 +258,9 @@ export function setOnPageAction(fn)  { onPageActionCallback = fn; }
 // (pageId) => Anzahl Annotationen der Seite — main.js kennt Canvas und Seitendaten
 let pageCountProvider = null;
 export function setPageCountProvider(fn) { pageCountProvider = fn; }
+// (pageId) => bool — darf die Seite gedreht werden (nur ohne gezeichneten Inhalt)
+let pageRotatableProvider = null;
+export function setPageRotatableProvider(fn) { pageRotatableProvider = fn; }
 
 const COMMON_SCALES = [20, 50, 100, 200, 500, 1000];
 
@@ -714,6 +717,7 @@ export function buildPageList() {
             <span class="page-actions">
                 <button class="page-action-btn" data-action="up" ${isFirst ? 'disabled' : ''} title="Seite nach oben">▲</button>
                 <button class="page-action-btn" data-action="down" ${isLast ? 'disabled' : ''} title="Seite nach unten">▼</button>
+                <button class="page-action-btn" data-action="rotate">↻</button>
                 <button class="page-action-btn" data-action="duplicate" title="Seite duplizieren">⧉</button>
                 <button class="page-action-btn" data-action="delete" ${canDelete ? '' : 'disabled'} title="${canDelete ? 'Seite löschen' : 'Die letzte Seite kann nicht gelöscht werden'}">✕</button>
             </span>
@@ -721,6 +725,20 @@ export function buildPageList() {
         `;
 
         renderPageCount(li.querySelector('.page-count-pill'), pageCountProvider?.(entry.id) ?? 0);
+
+        // Drehen-Knopf: Zustand erst beim Überfahren prüfen — die Aktionen sind ohnehin
+        // nur dann sichtbar, und so muss nicht jede Canvas-Änderung die Liste anfassen
+        const rotateBtn = li.querySelector('.page-action-btn[data-action="rotate"]');
+        const syncRotateBtn = () => {
+            const ok = pageRotatableProvider?.(entry.id) ?? true;
+            rotateBtn.disabled = !ok;
+            rotateBtn.title = ok ? 'Seite drehen (90° im Uhrzeigersinn)'
+                : window.PLANLI_READ_ONLY ? 'Im Nur-Lesen-Modus nicht verfügbar'
+                : 'Nur Seiten ohne Annotationen lassen sich drehen';
+        };
+        syncRotateBtn();
+        li.addEventListener('mouseenter', syncRotateBtn);
+        li.addEventListener('focusin', syncRotateBtn);
 
         // Eigener Name als textContent, nie per innerHTML (Nutzereingabe)
         if (entry.name) li.querySelector('.page-name').textContent = entry.name;
