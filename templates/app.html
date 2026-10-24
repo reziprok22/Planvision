@@ -168,21 +168,11 @@
         .page-list-item.active:hover { background: #eeeeee; }
         /* Griff fürs Umsortieren — nur hier lässt sich die Zeile ziehen.
            Mit Maus erst beim Überfahren der Zeile sichtbar, auf Touch immer. */
+        /* Punkte, Farbe und Hover-Sichtbarkeit: styles.css (gemeinsam mit dem Label-Manager) */
         .page-drag-handle {
             align-self: center;
             flex-shrink: 0;
-            margin: 0 -4px 0 -4px;
-            padding: 2px 2px;
-            font-size: 11px;
-            line-height: 1;
-            letter-spacing: -2px;
-            color: #bbb;
-            cursor: grab;
-        }
-        .page-drag-handle:hover { color: #555; }
-        @media (hover: hover) {
-            .page-drag-handle { opacity: 0; transition: opacity 0.15s; }
-            .page-list-item:hover .page-drag-handle { opacity: 1; }
+            margin: 0 -4px;
         }
         .page-sort-ghost { opacity: 0.35; background: #e8eefc; }
         .page-sort-drag {

@@ -1318,28 +1318,46 @@ input[type="checkbox"] {
 }
 
 .label-drag-handle {
-    display: inline-block;
-    padding: 2px 4px;
-    color: #bbb;
-    font-size: 11px;
-    line-height: 1;
-    letter-spacing: -2px;
-    cursor: grab;
-    user-select: none;
     vertical-align: middle;
+    user-select: none;
 }
 
+/* Griff der Seitenliste (app.html) und des Label-Managers: 2×3 Punkte, gezeichnet
+   statt der Glyphe ⋮⋮ — die war je nach Schrift haarfein und ihre zwei Spalten
+   standen weit auseinander. Zelle 5 px, Punkt 3 px ⇒ 2 px Spaltenabstand. Der
+   Text bleibt im Markup (Titel/Barrierefreiheit), wird nur ausgeblendet. */
+.page-drag-handle,
+.label-drag-handle {
+    --grip-dot: #b0b0b0;
+    display: inline-block;
+    box-sizing: content-box;
+    width: 8px;
+    height: 13px;
+    padding: 3px 4px;
+    font-size: 0;
+    color: transparent;
+    background-image: radial-gradient(circle, var(--grip-dot) 1.5px, transparent 1.75px);
+    background-size: 5px 5px;
+    background-position: -1px -1px;
+    background-origin: content-box;
+    background-clip: content-box;
+    cursor: grab;
+}
+
+.page-drag-handle:hover,
 .label-drag-handle:hover {
-    color: #555;
+    --grip-dot: #555;
 }
 
 /* Mit Maus erst beim Überfahren der Zeile sichtbar, auf Touch immer */
 @media (hover: hover) {
+    .page-drag-handle,
     .label-drag-handle {
         opacity: 0;
         transition: opacity 0.15s;
     }
 
+    .page-list-item:hover .page-drag-handle,
     #labelTable tbody tr:hover .label-drag-handle {
         opacity: 1;
     }
