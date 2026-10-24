@@ -1457,8 +1457,7 @@ function removeAllAiAnnotations() {
 /**
  * Calculate rectangle area from canvas object
  */
-function calculateRectangleAreaFromCanvas(rectObject) {
-  const pixelToMeter = getPixelToMeterFactor();
+function calculateRectangleAreaFromCanvas(rectObject, pixelToMeter = getPixelToMeterFactor()) {
   const actualWidth = rectObject.width * (rectObject.scaleX || 1);
   const actualHeight = rectObject.height * (rectObject.scaleY || 1);
   const widthM = actualWidth * pixelToMeter;
@@ -1469,10 +1468,9 @@ function calculateRectangleAreaFromCanvas(rectObject) {
 /**
  * Calculate polygon area from canvas object
  */
-function calculatePolygonAreaFromCanvas(polygonObject) {
+function calculatePolygonAreaFromCanvas(polygonObject, pixelToMeter = getPixelToMeterFactor()) {
   if (!polygonObject.points || polygonObject.points.length < 3) return 0;
-  
-  const pixelToMeter = getPixelToMeterFactor();
+
   const scaleX = polygonObject.scaleX || 1;
   const scaleY = polygonObject.scaleY || 1;
   
@@ -1499,27 +1497,31 @@ function calculatePolygonAreaFromCanvas(polygonObject) {
  * Measured value of an annotation: area (m²) for rectangles/polygons, length (m)
  * for lines. Single source for the results table, summary/legend and text labels.
  */
-function measureAnnotation(annotation) {
-  if (annotation.type === 'rect') {
-    return { value: calculateRectangleAreaFromCanvas(annotation), unit: 'm²' };
+// pixelToMeter: nur für gespeicherte Annotationen einer nicht offenen Seite
+// (refreshStoredPageMeasurements) — sonst gilt der Massstab der offenen Seite.
+// type klein vergleichen: serialisiert kann Fabric 'Rect' statt 'rect' schreiben.
+function measureAnnotation(annotation, pixelToMeter = getPixelToMeterFactor()) {
+  const type = (annotation.type || '').toLowerCase();
+  if (type === 'rect') {
+    return { value: calculateRectangleAreaFromCanvas(annotation, pixelToMeter), unit: 'm²' };
   }
-  if (annotation.type === 'polygon') {
-    return { value: calculatePolygonAreaFromCanvas(annotation), unit: 'm²' };
+  if (type === 'polygon') {
+    return { value: calculatePolygonAreaFromCanvas(annotation, pixelToMeter), unit: 'm²' };
   }
-  if (annotation.type === 'polyline') {
+  if (type === 'polyline') {
     // Scale like calculatePolygonAreaFromCanvas — a line resized via its corner
     // controls keeps its points and only gets scaleX/scaleY.
     const sx = annotation.scaleX || 1;
     const sy = annotation.scaleY || 1;
     const pts = (annotation.points || []).map(p => ({ x: p.x * sx, y: p.y * sy }));
-    return { value: calculatePolylineLength(pts), unit: 'm' };
+    return { value: calculatePolylineLength(pts, pixelToMeter), unit: 'm' };
   }
   return null;
 }
 
 /** Text-label content for an annotation: display number + measurement line. */
-function buildLabelText(annotation) {
-  const measured = measureAnnotation(annotation);
+function buildLabelText(annotation, pixelToMeter) {
+  const measured = measureAnnotation(annotation, pixelToMeter);
   const number = annotation.displayIndex || 1;
   return measured ? `${number}\n${measured.value.toFixed(2)} ${measured.unit}` : String(number);
 }
@@ -4383,8 +4385,8 @@ function dimOffsetFromPointer(p1, p2, pointer) {
   return (pointer.x - p1.x) * nx + (pointer.y - p1.y) * ny;
 }
 
-function dimMeasurementText(baseLenPx) {
-  return `${(baseLenPx * getPixelToMeterFactor()).toFixed(2)} m`;
+function dimMeasurementText(baseLenPx, pixelToMeter = getPixelToMeterFactor()) {
+  return `${(baseLenPx * pixelToMeter).toFixed(2)} m`;
 }
 
 // Derive full geometry (image px) from two base points + a signed offset.
@@ -4486,6 +4488,51 @@ function refreshAllDimensions() {
     }
   });
   canvas.requestRenderAll();
+}
+
+/**
+ * Messwerte einer NICHT offenen Seite nach einer Massstab-Änderung nachziehen.
+ * Auf dem Canvas rechnet das Öffnen der Seite ohnehin neu, aber PDF-Export und
+ * Speichern lesen die gespeicherten Texte (labelText, Bemassungs-text) direkt aus
+ * pageCanvasData — ohne das standen dort bis zum nächsten Öffnen die alten Werte.
+ * Gerechnet wird aus der Geometrie (nicht alte Werte umskaliert, die sind gerundet).
+ */
+async function refreshStoredPageMeasurements(pageId) {
+  const data = pageCanvasData[pageId];
+  if (!data) return;
+  const hasContent = data.canvas_annotations?.length || data.canvas_dimensions?.length;
+  if (!hasContent) return;
+  // Bildbreite wie getPixelToMeterFactor (naturalWidth); steht in jedem vom
+  // Canvas gesicherten Stand, sonst einmal das Seitenbild laden (Browser-Cache)
+  let imageWidth = data.image_width;
+  if (!imageWidth) {
+    const url = getPageEntry(pageId)?.imageUrl;
+    if (!url) return;
+    imageWidth = await new Promise(resolve => {
+      const img = new Image();
+      img.onload  = () => resolve(img.naturalWidth);
+      img.onerror = () => resolve(null);
+      img.src = url;
+    });
+    if (!imageWidth || currentPageId === pageId) return; // inzwischen offen → Canvas rechnet
+  }
+  const s = getPageSettings()[pageId] || {};
+  const pixelToMeter = ((s.format_width || 210) * (s.plan_scale || 100) / 1000) / imageWidth;
+
+  const byId = new Map();
+  for (const ann of data.canvas_annotations || []) {
+    if (ann.objectType !== 'annotation') continue;
+    ann.labelText = buildLabelText(ann, pixelToMeter);
+    if (ann.id != null) byId.set(ann.id, ann);
+  }
+  for (const tl of data.canvas_text_labels || []) {
+    const ann = byId.get(tl.linkedAnnotationId);
+    const text = ann ? textLabelContentFor(ann) : null;
+    if (text != null) tl.text = text;
+  }
+  for (const d of data.canvas_dimensions || []) {
+    if (d.baseLenPx != null) d.text = dimMeasurementText(d.baseLenPx, pixelToMeter);
+  }
 }
 
 function serializeDimensions() {
@@ -4968,10 +5015,8 @@ function recalculateAllIndices(sortBy = 'creation') {
  * @param {Array} points - Array of {x,y} points
  * @returns {number} Total length in meters
  */
-function calculatePolylineLength(points) {
+function calculatePolylineLength(points, pixelToMeter = getPixelToMeterFactor()) {
   if (points.length < 2) return 0;
-  
-  const pixelToMeter = getPixelToMeterFactor();
   
   // Canvas coordinates are now 1:1 with natural coordinates (no conversion needed)
   const naturalPoints = points;
@@ -5980,7 +6025,10 @@ async function initApp() {
     // #planScale gehört zur offenen Seite: der Massstab einer anderen Seite darf
     // dort nicht landen, sonst übernimmt die offene ihn beim nächsten
     // saveCurrentPageSettings() (und rechnet bis dahin falsch)
-    if (pageId !== currentPageId) return;
+    if (pageId !== currentPageId) {
+      refreshStoredPageMeasurements(pageId);
+      return;
+    }
     const scaleInput = document.getElementById('planScale');
     if (scaleInput) scaleInput.value = scale;
     // Refresh canvas labels and results table with new scale

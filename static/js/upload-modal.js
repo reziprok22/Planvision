@@ -697,7 +697,7 @@ export function buildPageList() {
                 </span>
                 <span class="page-meta">
                     ${sizeText ? `<span class="page-size-hint">${sizeText}</span>` : ''}
-                    <button type="button" class="page-scale-text" title="Massstab ändern">1:100</button>
+                    <button type="button" class="page-scale-text" title="Massstab ändern" data-scale="100">1:100</button>
                     <span class="page-scale-control">
                         <span class="scale-prefix">1:</span>
                         <select class="page-scale-select" data-page-id="${entry.id}">
@@ -705,7 +705,7 @@ export function buildPageList() {
                             <option value="custom">Eigener…</option>
                         </select>
                         <input type="number" class="page-scale-custom" data-page-id="${entry.id}"
-                               min="1" value="100" style="display:none">
+                               min="0.01" step="any" value="100" style="display:none">
                     </span>
                 </span>
             </span>
@@ -737,16 +737,34 @@ export function buildPageList() {
         const scaleText    = li.querySelector('.page-scale-text');
 
         // Massstab steht als Text "1:100" neben der Grösse; erst ein Klick zeigt
-        // das Dropdown (wird selten geändert, soll keine eigene Zeile belegen)
+        // das Dropdown (wird selten geändert, soll keine eigene Zeile belegen).
+        // Gültig ist immer der übernommene Wert in scaleText.dataset.scale — Dropdown
+        // und Feld sind nur der Entwurf: Escape, ungültige Eingaben und "Eigener…"
+        // ohne Eingabe stellen ihn wieder her, statt etwas anderes anzuzeigen oder
+        // stillschweigend zu übernehmen.
+        let cancelling = false;
+        const committedScale = () => parseFloat(scaleText.dataset.scale) || 100;
         const endScaleEdit = () => {
             li.classList.remove('scale-editing');
-            updateScaleText(li);
+            syncScaleControls(li, committedScale());
+        };
+        const commitScale = (value) => {
+            if (!(value > 0) || !Number.isFinite(value)) return;   // ungültig → bleibt beim alten
+            if (value === committedScale()) return;
+            scaleText.dataset.scale = String(value);
+            if (onScaleChangeCallback) onScaleChangeCallback(entry.id, value);
+        };
+        const cancelScaleEdit = () => {
+            cancelling = true;   // das Ausblenden löst blur am Feld aus — nicht übernehmen
+            endScaleEdit();
+            cancelling = false;
         };
         scaleText.addEventListener('click', e => {
             e.stopPropagation();
             li.classList.add('scale-editing');
             if (scaleSelect.value === 'custom') {
                 scaleInput.focus();
+                scaleInput.select();
                 return;
             }
             scaleSelect.focus();
@@ -754,28 +772,32 @@ export function buildPageList() {
         });
 
         scaleControl.addEventListener('click', e => e.stopPropagation());
-        scaleControl.addEventListener('keydown', e => { if (e.key === 'Escape') endScaleEdit(); });
+        scaleControl.addEventListener('keydown', e => { if (e.key === 'Escape') cancelScaleEdit(); });
 
         scaleSelect.addEventListener('change', () => {
             if (scaleSelect.value === 'custom') {
+                // Mit dem aktuellen Massstab vorbelegen: wegklicken ohne Eingabe ändert nichts
+                scaleInput.value = committedScale();
                 scaleInput.style.display = 'inline-block';
                 scaleInput.focus();
+                scaleInput.select();
             } else {
-                scaleInput.style.display = 'none';
-                if (onScaleChangeCallback) onScaleChangeCallback(entry.id, parseFloat(scaleSelect.value));
+                commitScale(parseFloat(scaleSelect.value));
                 endScaleEdit();
             }
         });
         scaleSelect.addEventListener('blur', e => {
-            if (scaleSelect.value !== 'custom' && e.relatedTarget !== scaleInput) endScaleEdit();
+            if (cancelling || e.relatedTarget === scaleInput) return;
+            if (!li.classList.contains('scale-editing')) return;
+            endScaleEdit();
         });
 
         scaleInput.addEventListener('blur', e => {
             // Wechsel zurück ins Dropdown: weder übernehmen noch schliessen, sonst
             // verschwindet das Dropdown schon beim Anklicken
-            if (e.relatedTarget === scaleSelect) return;
-            const val = parseFloat(scaleInput.value);
-            if (val > 0 && onScaleChangeCallback) onScaleChangeCallback(entry.id, val);
+            if (cancelling || e.relatedTarget === scaleSelect) return;
+            if (!li.classList.contains('scale-editing')) return;
+            commitScale(parseFloat(scaleInput.value));
             endScaleEdit();
         });
         scaleInput.addEventListener('keydown', e => { if (e.key === 'Enter') scaleInput.blur(); });
@@ -833,14 +855,24 @@ function setupPageSorting() {
     });
 }
 
-/** Text "1:N" einer Zeile aus Dropdown bzw. eigenem Wert nachziehen. */
-function updateScaleText(li) {
+/**
+ * Text "1:N", Dropdown und eigenes Feld einer Zeile auf einen Massstab setzen.
+ * Der Text kommt nur aus dem übernommenen Wert, nie aus einem halb getippten Feld.
+ */
+function syncScaleControls(li, scale) {
     const text   = li?.querySelector('.page-scale-text');
     const select = li?.querySelector('.page-scale-select');
     const input  = li?.querySelector('.page-scale-custom');
     if (!text || !select) return;
-    const value = select.value === 'custom' ? input?.value : select.value;
-    text.textContent = `1:${value || '?'}`;
+    text.dataset.scale = String(scale);
+    text.textContent = `1:${scale}`;
+    if (COMMON_SCALES.includes(scale)) {
+        select.value = String(scale);
+        if (input) input.style.display = 'none';
+    } else {
+        select.value = 'custom';
+        if (input) { input.value = scale; input.style.display = 'inline-block'; }
+    }
 }
 
 function renderPageCount(pill, count) {
@@ -920,16 +952,9 @@ export function initSidebarFromProject(projectName) {
  */
 export function setPageScaleInSidebar(pageId, scale) {
     const select = document.querySelector(`.page-scale-select[data-page-id="${pageId}"]`);
-    const input  = document.querySelector(`.page-scale-custom[data-page-id="${pageId}"]`);
-    if (!select) return;
-    if (COMMON_SCALES.includes(scale)) {
-        select.value = String(scale);
-        if (input) input.style.display = 'none';
-    } else {
-        select.value = 'custom';
-        if (input) { input.value = scale; input.style.display = 'inline-block'; }
-    }
-    updateScaleText(select.closest('.page-list-item'));
+    const value  = parseFloat(scale);
+    if (!select || !(value > 0)) return;
+    syncScaleControls(select.closest('.page-list-item'), value);
 }
 
 /**
