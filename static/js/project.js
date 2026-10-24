@@ -6,7 +6,7 @@ import { setCurrentLabels, getAllLabels } from './labels.js';
 import { initSidebarFromProject, getUploadedBaseName, setProjectName, startNewProject, confirmDiscardChanges } from './upload-modal.js';
 import { saveProjectAsZip, buildProjectZipBlob, buildProjectManifest, loadProjectFromZip } from './project-zip.js';
 import { exportAnnotatedPdfClient, exportReportPdfClient } from './pdf-export-client.js';
-import { getCsrfToken } from './pdf-handler.js';
+import { getCsrfToken, warmUpDetection } from './pdf-handler.js';
 
 let saveProjectBtn, loadProjectBtn, exportPdfBtn, exportAnnotatedPdfBtn;
 
@@ -443,6 +443,7 @@ async function handleLoad(file) {
 
     const analyzeBtn = document.getElementById('analyzeCurrentPageBtn');
     if (analyzeBtn) analyzeBtn.disabled = false;
+    warmUpDetection();  // GPU startet schon, während der Nutzer sich im Plan orientiert
 
     // Sync all sidebar scale dropdowns with loaded settings
     if (window.syncAllPageScalesInSidebar) window.syncAllPageScalesInSidebar();

@@ -893,7 +893,8 @@ class GpuServiceTests(TestCase):
         import model_handler
         self.mh = model_handler
         patcher = mock.patch.multiple(model_handler, GPU_SERVICE_URL='https://gpu.example/x',
-                                      GPU_SERVICE_KEY='k', _gpu_skip_until=0.0)
+                                      GPU_SERVICE_KEY='k', _gpu_skip_until=0.0,
+                                      _gpu_warm_until=0.0)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -949,3 +950,38 @@ class GpuServiceTests(TestCase):
             resp = self.client.post('/analyze_page', {'session_id': str(project.id), 'page': 1})
         self.assertEqual(resp.status_code, 503)
         self.assertIn('nicht verfügbar', resp.json()['error'])
+
+    def test_warm_up_pings_health_once_per_interval(self):
+        # Thread synchron laufen lassen, damit der Aufruf im Test sichtbar ist
+        with mock.patch('urllib.request.urlopen', return_value=self._response({})) as urlopen, \
+                mock.patch('threading.Thread', side_effect=lambda target, daemon: mock.Mock(
+                    start=target)):
+            self.assertTrue(self.mh.warm_up())
+            self.assertFalse(self.mh.warm_up())  # noch warm → kein zweiter Weckruf
+        self.assertEqual(urlopen.call_count, 1)
+        req = urlopen.call_args.args[0]
+        self.assertEqual(req.full_url, 'https://gpu.example/x/health')
+        self.assertEqual(req.get_header('Authorization'), 'Bearer k')
+
+    def test_successful_detection_counts_as_warm(self):
+        payload = {'boxes': [], 'scores': []}
+        with mock.patch('urllib.request.urlopen', return_value=self._response(payload)), \
+                mock.patch('threading.Thread') as thread:
+            self.mh.predict_image(b'jpeg')
+            self.assertFalse(self.mh.warm_up())
+        thread.assert_not_called()
+
+    def test_warm_up_is_noop_without_service(self):
+        with mock.patch.object(self.mh, 'GPU_SERVICE_URL', ''), \
+                mock.patch('threading.Thread') as thread:
+            self.assertFalse(self.mh.warm_up())
+        thread.assert_not_called()
+
+    def test_warmup_endpoint(self):
+        self.assertEqual(self.client.post('/gpu/warmup').status_code, 401)
+        self.client.force_login(User.objects.create_user('warm@example.com', password='pw'))
+        self.assertEqual(self.client.get('/gpu/warmup').status_code, 405)
+        with mock.patch('core.views.warm_up', return_value=True) as warm:
+            resp = self.client.post('/gpu/warmup')
+        self.assertEqual(resp.json(), {'warming': True})
+        warm.assert_called_once()

@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -38,6 +39,14 @@ GPU_SERVICE_TIMEOUT = float(os.environ.get('GPU_SERVICE_TIMEOUT', 180))
 # gehalten, weil es keinen Rückfall gibt: so lange sieht jeder nur den Hinweis.
 GPU_SERVICE_COOLDOWN = 60
 _gpu_skip_until = 0.0
+# Vorwärmen: ein GET /health weckt den Dienst (Verda skaliert von 0 auf 1), damit
+# der Kaltstart (bis ~1:40 min ohne Image-Cache) schon läuft, während der Nutzer
+# noch Massstab setzt und sich orientiert — statt erst beim Klick auf „Erkennen“.
+# Jedes Wecken kostet mindestens den Scale-down-Delay (30 min) GPU-Laufzeit; danach
+# hält jede Anfrage den Dienst ohnehin warm. Deshalb pro Worker höchstens einmal
+# in diesem Abstand, knapp unter dem Scale-down-Delay.
+GPU_WARMUP_INTERVAL = 25 * 60
+_gpu_warm_until = 0.0
 
 # Lokaler TiledDetector, erst beim ersten Gebrauch geladen
 _local_detector = None
@@ -73,13 +82,40 @@ def _predict_local(image_bytes, threshold):
     return boxes, scores
 
 
+def _ping_gpu_service():
+    req = urllib.request.Request(f'{GPU_SERVICE_URL}/health',
+                                 headers={'Authorization': f'Bearer {GPU_SERVICE_KEY}'})
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=GPU_SERVICE_TIMEOUT) as r:
+            r.read()
+        logger.info('GPU-Dienst vorgewärmt in %.1f s', time.time() - t0)
+    except Exception as e:
+        # Nur ein Hinweis: scheitert der Dienst wirklich, meldet das die Erkennung selbst
+        logger.warning('GPU-Dienst vorwärmen fehlgeschlagen nach %.1f s: %r', time.time() - t0, e)
+
+
+def warm_up():
+    """
+    Weckt den GPU-Dienst im Hintergrund. True, wenn ein Weckruf losgeschickt wurde;
+    False lokal (ohne GPU_SERVICE_URL) oder wenn der Dienst ohnehin noch warm ist.
+    """
+    global _gpu_warm_until
+    if uses_local_model() or time.time() < _gpu_warm_until:
+        return False
+    _gpu_warm_until = time.time() + GPU_WARMUP_INTERVAL
+    # Daemon-Thread: der Request soll nicht den Kaltstart lang einen Worker blockieren
+    threading.Thread(target=_ping_gpu_service, daemon=True).start()
+    return True
+
+
 def _predict_gpu_service(image_bytes, threshold):
     """
     Schickt das Seitenbild an den GPU-Dienst und liefert (boxes, scores).
     Wirft DetectionUnavailable, wenn der Dienst nicht erreichbar ist oder nach
     einem Fehler gerade pausiert.
     """
-    global _gpu_skip_until
+    global _gpu_skip_until, _gpu_warm_until
     if time.time() < _gpu_skip_until:
         raise DetectionUnavailable('GPU-Dienst pausiert nach einem Fehler')
     query = urllib.parse.urlencode({'score_thr': threshold})
@@ -100,6 +136,7 @@ def _predict_gpu_service(image_bytes, threshold):
         logger.warning('GPU-Dienst fehlgeschlagen nach %.1f s (%d s Pause): %r %s',
                        time.time() - t0, GPU_SERVICE_COOLDOWN, e, detail)
         raise DetectionUnavailable(str(e)) from e
+    _gpu_warm_until = time.time() + GPU_WARMUP_INTERVAL  # Dienst läuft jetzt sicher
     logger.info('GPU-Dienst: %d Boxen in %.1f s (Inferenz %s s)',
                 len(boxes), time.time() - t0, data.get('seconds'))
     return boxes, scores

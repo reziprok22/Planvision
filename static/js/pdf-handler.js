@@ -8,6 +8,23 @@ export function getCsrfToken() {
     .find(c => c.startsWith('csrftoken='))?.split('=')[1] ?? '';
 }
 
+// GPU-Dienst vorwärmen (POST /gpu/warmup → model_handler.warm_up): ein Kaltstart
+// dauert bis ~1:40 min. Aufgerufen, sobald ein Plan im Editor ist (Upload, Projekt
+// öffnen) und beim Öffnen des Erkennen-Modals — so läuft der Start schon, bevor
+// der Nutzer auf „Erkennen“ klickt. Der Server drosselt selbst (pro Worker alle
+// 25 min); hier nur, damit nicht jede Aktion eine Anfrage schickt. Nicht im
+// Read-Only (darf nicht erkennen) und nicht in der Demo (erkennt nie, oft anonym).
+const WARMUP_INTERVAL_MS = 20 * 60 * 1000;
+let lastWarmup = 0;
+export function warmUpDetection() {
+  if (window.PLANLI_READ_ONLY) return;
+  if (new URLSearchParams(window.location.search).has('demo')) return;
+  if (Date.now() - lastWarmup < WARMUP_INTERVAL_MS) return;
+  lastWarmup = Date.now();
+  fetch('/gpu/warmup', { method: 'POST', headers: { 'X-CSRFToken': getCsrfToken() } })
+    .catch(() => {});  // nur ein Vorlauf — scheitert er, wartet die Erkennung eben selbst
+}
+
 // Wahrgenommene Helligkeit (sRGB-Koeffizienten) — gemeinsame Basis für die
 // Kontrastfarbe von Label-Badges auf Canvas (main.js) und im PDF-Export.
 export function isLightColor(hex) {

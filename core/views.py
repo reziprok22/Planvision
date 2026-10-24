@@ -30,7 +30,7 @@ from accounts.models import subscription_for
 from pdf2image import convert_from_path
 from PyPDF2 import PdfReader
 
-from model_handler import predict_image, DetectionUnavailable
+from model_handler import predict_image, warm_up, DetectionUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -458,6 +458,17 @@ def upload_append(request):
     except Exception as e:
         logger.exception("Upload-append error")
         return JsonResponse({'error': str(e)}, status=500)
+
+
+@require_POST
+def gpu_warmup(request):
+    """Weckt den GPU-Dienst vorab (Upload/Projekt öffnen), siehe model_handler.warm_up."""
+    denied = _access_denied(request)
+    if denied:
+        return denied
+    if _read_only(request):  # darf ohnehin nicht erkennen — keine GPU-Zeit verbrennen
+        return JsonResponse({'warming': False})
+    return JsonResponse({'warming': warm_up()})
 
 
 @require_POST

@@ -45,6 +45,7 @@ import {
   movePageInManifest,
   movePageToIndex,
   renamePageInManifest,
+  warmUpDetection,
 } from './pdf-handler.js';
 import { setupProject, maybeLoadDemoProject } from './project.js';
 import { setupOnboarding } from './onboarding.js';
@@ -5368,6 +5369,7 @@ async function initApp() {
     console.log('Upload ready:', uploadInfo);
 
     setPdfSessionId(uploadInfo.session_id);
+    warmUpDetection();  // GPU startet schon, während der Nutzer den Plan einrichtet
 
     // Full reset for new upload – clear all previous project state
     pageCanvasData   = {};
@@ -5731,6 +5733,7 @@ async function initApp() {
   const openDetectModal = () => {
     if (READ_ONLY) { alert(READ_ONLY_MSG); return; }
     if (!windowDetectModal) return;
+    warmUpDetection();               // falls seit Upload/Öffnen schon länger her
     updateDetectionTable();          // show the persisted list for this page
     updateAiLabelQuickList();        // labels/colours or the page's target label may have changed
     const detectionError = document.getElementById('detectionError');
