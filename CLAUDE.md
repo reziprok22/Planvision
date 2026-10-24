@@ -348,6 +348,16 @@ When changing PDF processing:
 2. Ensure `pdf-handler.js` manages navigation state correctly
 3. PDF export is fully frontend-based via `static/js/pdf-export-client.js` (pdf-lib) — no backend involved
 
+## Geplante Features (Backlog, niedrige Priorität)
+
+- **Seitentitel und Massstab aus dem Plankopf lesen** (Idee 24.10.2026, noch nicht begonnen): beim Upload/Anhängen pro Seite Titel („Grundriss EG“, „Schnitt A-A“) und Massstab vorschlagen und als `name` im `page_manifest` bzw. als Seitenmassstab setzen — nur leere/Standardwerte füllen, nie Nutzereingaben überschreiben
+  - **Text**: CAD-PDFs haben meist Vektortext → `pdftotext -bbox-layout` (poppler, auf dem Server schon da) oder `pdfplumber`, mit Position/Schriftgrösse. OCR nur als Fallback für Seiten ohne Text (Scans), dann nur den Plankopf-Ausschnitt per tesseract (`deu`), nicht ocrmypdf übers ganze Dokument (zu schwer/langsam auf der Hetzner-CPU)
+  - **Massstab**: Regex `1\s*:\s*(\d+)` gegen übliche Werte; Fallen: mehrere Massstäbe pro Blatt („Detail 1:20“), Sammelblätter — Plankopf-Treffer bevorzugen, bei Mehrdeutigkeit nichts setzen (ein falscher Massstab verfälscht alle Flächen)
+  - **Titel**: schwieriger, Plankopf-Layout je Büro verschieden. Heuristik (Plankopf meist unten rechts, Seitendrehung beachten; Schlüsselwörter Grundriss/Schnitt/Ansicht/Fassade/Situation/EG/OG/UG/DG + Schriftgrösse) oder kleines LLM auf den Plankopf-Text (robuster, aber weiterer Auftragsbearbeiter → Datenschutzerklärung)
+  - **Einbindung**: `_convert_pdf_to_images` liefert `suggested_name`/`suggested_scale` je Seite mit; `name` existiert schon im Manifest, kein Versionssprung
+  - **Zuerst messen**: Prototyp-Skript gegen die `.planli` in `fenster_planli/` — deren Seitennamen und Massstäbe sind die Referenz
+  - Aufwand grob: Vektortext + Regex + Heuristik + Einbindung 1–2 Tage, OCR-Fallback +1 Tag
+
 ## Ausgeschalteter Code (Kandidaten zum Entfernen)
 
 Funktionen, die in der UI ausgeblendet sind, deren Code aber noch lebt. Bewährt sich die neue Lösung, kann der Code weg; sonst lässt er sich mit einer Zeile zurückholen. Beim Entfernen den Eintrag hier löschen.
