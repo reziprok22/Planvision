@@ -19,7 +19,7 @@
  */
 
 import JSZip from 'jszip';
-import { sanitizeFileBase } from './pdf-handler.js';
+import { sanitizeFileBase, downloadBlob } from './pdf-handler.js';
 
 // PDFs und JPEGs sind bereits komprimiert — sie nochmal zu deflaten kostet nur
 // Zeit (gemessen: 5.0 s statt 0.3 s bei 100 MB) und spart null Byte. Nur die
@@ -214,17 +214,10 @@ async function sha256Hex(blob) {
 export async function saveProjectAsZip(params) {
   const blob = await buildProjectZipBlob(params);
 
-  const url = URL.createObjectURL(blob);
-  const a   = document.createElement('a');
-  a.href     = url;
   // .planli = ein Planli-Projekt (intern ein ZIP). Eigene Endung, damit Nutzer
   // es nicht für ein zu entpackendes Archiv halten – wird über "Projekt öffnen"
   // wieder geladen (loadProjectFromZip akzeptiert weiterhin alte .zip-Dateien).
-  a.download = `${sanitizeFileBase(params.projectName, 'planli')}.planli`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  downloadBlob(blob, `${sanitizeFileBase(params.projectName, 'planli')}.planli`);
 }
 
 /**

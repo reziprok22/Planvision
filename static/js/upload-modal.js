@@ -23,9 +23,8 @@ import Sortable from 'sortablejs';
 
 // ── Internal state ──────────────────────────────────────────────────
 // Page data itself (order, ids, image URLs, sizes) lives in pdf-handler.js's
-// page manifest — this module is a view over it. Only upload-specific state
-// (session, filename) stays local.
-let currentSessionId = null;
+// page manifest — this module is a view over it, the server session id too
+// (getPdfSessionId). Only the filename stays local.
 let currentFileName  = '';
 
 // ── DOM refs ─────────────────────────────────────────────────────────
@@ -375,7 +374,6 @@ export function startNewProject() {
 /** Reset all state and UI to initial "waiting for file" */
 function resetUploadModal() {
     projectGeneration++;
-    currentSessionId   = null;
     currentFileName    = '';
     clearThumbCache();
     clearMipmapCache();
@@ -390,7 +388,6 @@ function resetUploadModal() {
 }
 
 // ── Accessors used by main.js ─────────────────────────────────────────
-export function getSessionId()    { return currentSessionId; }
 
 /**
  * Base name of the currently loaded plan (uploaded filename without extension),
@@ -522,15 +519,8 @@ async function uploadNewProject(file) {
         const data = await response.json();
         projectGeneration++;
         currentFileName = file.name;
-        currentSessionId = data.session_id;
-        const allPages = data.all_pages || [];
-        const pageSizes = (data.page_sizes || []).map(s => ({
-            width_mm:  Math.round(s[0]),
-            height_mm: Math.round(s[1])
-        }));
-
         // Build the page manifest (single source of truth for page order/identity)
-        initPageManifestFromUpload(allPages, pageSizes);
+        initPageManifestFromUpload(data.all_pages, data.page_sizes);
 
         // Online-Ablage: frischer Upload = neues Projekt (nicht das zuvor
         // geöffnete Cloud-Projekt überschreiben)
@@ -542,9 +532,8 @@ async function uploadNewProject(file) {
         // Tell main.js that upload is ready
         if (typeof window.onUploadReady === 'function') {
             window.onUploadReady({
-                session_id:    currentSessionId,
-                is_pdf:        data.is_pdf,
-                original_file: data.is_pdf ? file : null
+                session_id:    data.session_id,
+                original_file: file   // der Server nimmt nur PDFs an
             });
         }
     } finally {
@@ -615,18 +604,13 @@ async function appendFile(file, generation, navigate) {
 
     const data = await response.json();
     if (projectGeneration !== generation) throw new Error('nicht angehängt, das Projekt wurde gewechselt');
-    const pageSizes = (data.page_sizes || []).map(s => ({
-        width_mm:  Math.round(s[0]),
-        height_mm: Math.round(s[1])
-    }));
-
     // Nie eine vorhandene Quell-PDF überschreiben: deren Seiten zeigten
     // sonst auf eine fremde PDF (Export-Absturz "reading 'node'").
     if (data.source_index !== sourceIndex || getSourcePdfBlob(data.source_index)) {
         throw new Error('Interner Fehler bei der Quell-Nummer – bitte Seite neu laden und nochmals anhängen.');
     }
     setSourcePdfBlob(data.source_index, file);
-    const newEntries = appendPagesToManifest(data.all_pages || [], pageSizes, data.source_index);
+    const newEntries = appendPagesToManifest(data.all_pages, data.page_sizes, data.source_index);
 
     buildPageList();
     // Let main.js initialise settings for the new pages (and navigate there)
@@ -1202,10 +1186,7 @@ function startPageRename(li, entry, position) {
  * manifest has already been restored via pdf-handler's setPageManifest().
  */
 export function initSidebarFromProject(projectName) {
-  // Drop any session from a previously uploaded file — otherwise analyses of
-  // the loaded project would run against the old project's server session
   projectGeneration++;
-  currentSessionId  = null;
   currentFileName   = projectName;
   // Vorschaubilder des vorher geöffneten Projekts freigeben (ein Projekt kann
   // direkt aus der Projektübersicht heraus gewechselt werden, ohne Reset)

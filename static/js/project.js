@@ -6,7 +6,11 @@ import { setCurrentLabels, getAllLabels } from './labels.js';
 import { initSidebarFromProject, getUploadedBaseName, setProjectName, startNewProject, confirmDiscardChanges } from './upload-modal.js';
 import { saveProjectAsZip, buildProjectZipBlob, buildProjectManifest, loadProjectFromZip } from './project-zip.js';
 import { exportAnnotatedPdfClient, exportReportPdfClient } from './pdf-export-client.js';
-import { getCsrfToken, warmUpDetection } from './pdf-handler.js';
+import {
+  getCsrfToken, warmUpDetection, getPdfSessionId, setPdfSessionId,
+  getAllPdfPages, getPageManifest, setPageManifest, getPageSettings, setPageSettings,
+  getAllSourcePdfBlobs, setAllSourcePdfBlobs,
+} from './pdf-handler.js';
 
 let saveProjectBtn, loadProjectBtn, exportPdfBtn, exportAnnotatedPdfBtn;
 
@@ -16,14 +20,12 @@ let saveProjectBtn, loadProjectBtn, exportPdfBtn, exportAnnotatedPdfBtn;
 let cloudEnabled = false;
 let currentCloudProjectId = null;
 let zipFileInput;
-let pdfModule;
 
-export function setupProject(elements, modules) {
+export function setupProject(elements) {
   saveProjectBtn        = elements.saveProjectBtn;
   loadProjectBtn        = elements.loadProjectBtn;
   exportPdfBtn          = elements.exportPdfBtn;
   exportAnnotatedPdfBtn = elements.exportAnnotatedPdfBtn;
-  pdfModule             = modules.pdfModule;
 
   // Hidden file input for ZIP import
   zipFileInput          = document.createElement('input');
@@ -86,9 +88,9 @@ function collectZipParams(projectName) {
     projectName,
     canvasData:      window.collectAllPagesCanvasData(),
     labels:          getAllLabels(),
-    settings:        pdfModule.getPageSettings(),
-    pageImageUrls:   pdfModule.getAllPdfPages(),
-    sourcePdfBlobs:  pdfModule.getAllSourcePdfBlobs(),
+    settings:        getPageSettings(),
+    pageImageUrls:   getAllPdfPages(),
+    sourcePdfBlobs:  getAllSourcePdfBlobs(),
   };
 }
 
@@ -198,7 +200,7 @@ async function handleBugReportSubmit(closeModal) {
     if (reportType === 'bug') fd.append('client_info', collectClientInfo());
 
     // Attach the current project as ZIP (same content as the save button)
-    if (attachProject?.checked && pdfModule.getAllPdfPages().length && window.collectAllPagesCanvasData) {
+    if (attachProject?.checked && getAllPdfPages().length && window.collectAllPagesCanvasData) {
       const blob = await buildProjectZipBlob(collectZipParams('bug-report'));
       fd.append('project_zip', new File([blob], 'project.zip', { type: 'application/zip' }));
     }
@@ -342,7 +344,7 @@ async function handleFeedbackSubmit(closeModal, hideBanner) {
 // ── Save ─────────────────────────────────────────────────────────────────────
 
 async function handleSave() {
-  if (!pdfModule.getAllPdfPages().length) {
+  if (!getAllPdfPages().length) {
     alert('Bitte zuerst eine Datei hochladen.');
     return;
   }
@@ -376,7 +378,7 @@ async function handleSave() {
 
 /** Datei-Download (.planli) — bisheriges Speichern, jetzt Menüpunkt. */
 async function handleDownload() {
-  if (!pdfModule.getAllPdfPages().length) {
+  if (!getAllPdfPages().length) {
     alert('Bitte zuerst eine Datei hochladen.');
     return;
   }
@@ -424,17 +426,17 @@ async function handleLoad(file) {
       width_mm:  entry.width_mm  ?? Math.round(parseFloat(settings[entry.id]?.format_width)  || 210),
       height_mm: entry.height_mm ?? Math.round(parseFloat(settings[entry.id]?.format_height) || 297),
     }));
-    pdfModule.setPageManifest(fullManifest);
+    setPageManifest(fullManifest);
 
     // Restore state
     if (window.initializePageCanvasData) window.initializePageCanvasData(canvasData);
-    pdfModule.setPageSettings(settings);
-    pdfModule.setPdfSessionId(null);
+    setPageSettings(settings);
+    setPdfSessionId(null);
 
     if (labels.length > 0) setCurrentLabels(labels);
 
     // Store the source PDF(s) for frontend export / session re-establishment
-    pdfModule.setAllSourcePdfBlobs(sourcePdfBlobs);
+    setAllSourcePdfBlobs(sourcePdfBlobs);
 
     initSidebarFromProject(metadata.project_name);
 
@@ -500,8 +502,10 @@ async function sendTrainingData() {
   // Nur mit ausdrücklicher Einwilligung (session-weiter Toggle im Header-Menü,
   // Default aus). Ohne Zustimmung verlässt nichts den Client.
   if (localStorage.getItem('ai_training_consent') !== 'true') return;
-  const sessionId = window.getUploadModalSessionId ? window.getUploadModalSessionId() : null;
-  if (!sessionId || !window.collectAllPagesCanvasData || !pdfModule.getAllPdfPages().length) return;
+  // Server-Session des Projekts: nach Upload gesetzt, bei geöffneten Projekten erst
+  // nach der ersten Erkennung bzw. dem ersten Anhängen (ensureServerSession)
+  const sessionId = getPdfSessionId();
+  if (!sessionId || !window.collectAllPagesCanvasData || !getAllPdfPages().length) return;
   try {
     // Vollständiges, ladbares Projekt-ZIP (identisch zum "Speichern"-Export),
     // damit die Qualität später in der App per "Öffnen" geprüft werden kann.
@@ -522,7 +526,7 @@ async function sendTrainingData() {
 
 /** Gemeinsamer Ablauf für beide PDF-Exporte (Bericht + annotierter Plan). */
 async function runPdfExport(startMsg, successMsg, exporter, eventName) {
-  if (!pdfModule.getAllPdfPages().length) {
+  if (!getAllPdfPages().length) {
     alert('Kein aktiver Plan. Bitte laden Sie zuerst eine Datei hoch oder ein Projekt.');
     return;
   }
@@ -534,8 +538,8 @@ async function runPdfExport(startMsg, successMsg, exporter, eventName) {
     const pageCanvasData = window.getPageCanvasData ? window.getPageCanvasData() : {};
     sendTrainingData();
     await exporter({
-      pageImageUrls: pdfModule.getAllPdfPages(),
-      pageManifest:  pdfModule.getPageManifest(),
+      pageImageUrls: getAllPdfPages(),
+      pageManifest:  getPageManifest(),
       pageCanvasData,
       labels:        getAllLabels(),
       projectName:   getUploadedBaseName() || document.title.replace('Planli – ', '') || 'Planli',
@@ -554,7 +558,7 @@ export function exportPdf() {
 
 export function exportAnnotatedPdf() {
   return runPdfExport('Annotierter Plan wird erstellt…', 'Plan erstellt ✓', (params) =>
-    exportAnnotatedPdfClient({ ...params, sourcePdfBlobs: pdfModule.getAllSourcePdfBlobs() }), 'PDF Export: Plan');
+    exportAnnotatedPdfClient({ ...params, sourcePdfBlobs: getAllSourcePdfBlobs() }), 'PDF Export: Plan');
 }
 
 // ── Status helper ─────────────────────────────────────────────────────────────
@@ -636,7 +640,7 @@ async function openDashboard() {
   // "Zurück zum Editor" (✕) nur anbieten, wenn dahinter auch ein Plan geladen ist —
   // beim App-Start führte er sonst in einen leeren Editor.
   const closeBtn = document.getElementById('cloudCloseBtn');
-  if (closeBtn) closeBtn.style.display = pdfModule.getAllPdfPages().length ? '' : 'none';
+  if (closeBtn) closeBtn.style.display = getAllPdfPages().length ? '' : 'none';
   const listEl = document.getElementById('cloudProjectList');
   try {
     const res = await fetch('/cloud/projects', { headers: { 'X-CSRFToken': getCsrfToken() } });

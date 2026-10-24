@@ -4,7 +4,7 @@
  */
 
 import Sortable from 'sortablejs';
-import { isLightColor } from './pdf-handler.js';
+import { isLightColor, downloadBlob } from './pdf-handler.js';
 
 // DOM references
 let labelManagerModal;
@@ -599,20 +599,26 @@ function updateCanvasLayerOrder() {
     for (const pageNum in pageCanvasData) {
       const pageData = pageCanvasData[pageNum];
       if (pageData && pageData.canvas_annotations) {
-        // Sort the stored annotations by label order
-        pageData.canvas_annotations.sort((a, b) => {
-          const labelIdA = a.labelId || a.objectLabel || 999;
-          const labelIdB = b.labelId || b.objectLabel || 999;
-          
-          const indexA = currentLabels.findIndex(label => label.id === labelIdA);
-          const indexB = currentLabels.findIndex(label => label.id === labelIdB);
-          
-          // UMGEKEHRTE Logik: Lower table index = higher layer (front), higher table index = lower layer (behind)
-          return indexB - indexA;
-        });
+        pageData.canvas_annotations.sort(compareByLabelLayer);
       }
     }
   }
+}
+
+/**
+ * Reihenfolge zweier Annotationen nach Label-Ebene (offene Seite und gespeicherte
+ * Seiten): weiter oben in der Label-Liste = weiter vorn (später gezeichnet).
+ * Annotationen ohne bekanntes Label liegen ganz hinten.
+ */
+function labelLayerIndex(annotation) {
+  const id = annotation.labelId || annotation.objectLabel;
+  const i = currentLabels.findIndex(l => l.id === id);
+  return i === -1 ? Infinity : i;
+}
+
+function compareByLabelLayer(a, b) {
+  const ia = labelLayerIndex(a), ib = labelLayerIndex(b);
+  return ia === ib ? 0 : (ia < ib ? 1 : -1);   // höherer Index zuerst → niedriger vorn
 }
 
 /**
@@ -638,17 +644,7 @@ function sortCanvasObjectsByLabelOrder(canvas) {
     const rb = layerRank(b);
     if (ra !== rb) return ra - rb;
 
-    // Both annotations: lower currentLabels index → front (later in _objects)
-    if (ra === 1) {
-      const idA = a.labelId || a.objectLabel || 999;
-      const idB = b.labelId || b.objectLabel || 999;
-      const ia = currentLabels.findIndex(l => l.id === idA);
-      const ib = currentLabels.findIndex(l => l.id === idB);
-      const fa = ia === -1 ? 999 : ia;
-      const fb = ib === -1 ? 999 : ib;
-      return fb - fa; // higher index first → lower index last (front)
-    }
-    return 0;
+    return ra === 1 ? compareByLabelLayer(a, b) : 0;
   });
 
   canvas.requestRenderAll();
@@ -1024,13 +1020,7 @@ function importLabels() {
  * Export labels to a JSON file
  */
 function exportLabels() {
-  const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(currentLabels, null, 2));
-  const downloadAnchorNode = document.createElement('a');
-  downloadAnchorNode.setAttribute("href", dataStr);
-  downloadAnchorNode.setAttribute("download", "planli_labels.json");
-  document.body.appendChild(downloadAnchorNode);
-  downloadAnchorNode.click();
-  downloadAnchorNode.remove();
+  downloadBlob(new Blob([JSON.stringify(currentLabels, null, 2)], { type: 'application/json' }), 'planli_labels.json');
 }
 
 /**

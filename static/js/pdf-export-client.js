@@ -7,7 +7,7 @@
  */
 
 import { PDFDocument, rgb, degrees, StandardFonts } from 'pdf-lib';
-import { autoFontScale, isLightColor, sanitizeFileBase } from './pdf-handler.js';
+import { autoFontScale, isLightColor, isClosedLine, sanitizeFileBase, downloadBlob } from './pdf-handler.js';
 import { textLabelContentFor, TEXT_LABEL_BG_ALPHA } from './labels.js';
 import { summarizeByLabel, measurementFromLabelText, legendCells, legendLayout, legendStyle, LEGEND_TITLE } from './legend.js';
 
@@ -210,8 +210,8 @@ function drawAnnotationsOnPage(page, canvasAnnotations, canvasTextLabels, T, sx,
     for (const ann of canvasAnnotations) {
         if (ann.objectType !== 'annotation') continue;
 
-        const labelId  = ann.labelId ?? ann.objectLabel ?? 0;
-        const colorHex = labelMap[labelId]?.color || '#888888';
+        // Farbe wie auf dem Canvas: die der Annotation (bleibt auch ohne Label)
+        const colorHex = ann.stroke || labelMap[ann.labelId ?? ann.objectLabel]?.color || '#888888';
         const color    = hexToRgb(colorHex);
         const fill     = parseFill(ann.fill, colorHex);
         const strokeW  = Math.max(0.5, (ann.strokeWidth || 2) * Math.min(sx, sy));
@@ -254,9 +254,12 @@ function drawAnnotationsOnPage(page, canvasAnnotations, canvasTextLabels, T, sx,
             }
             // Endpoint dots at first/last vertex — mirrors Polyline._render on canvas
             // (radius = strokeWidth + 1.5 in image px, scaled to page units).
-            const dotR = ((ann.strokeWidth || 2) + 1.5) * Math.min(sx, sy);
-            for (const p of [pts[0], pts[pts.length - 1]]) {
-                page.drawCircle({ x: p.x, y: p.y, size: dotR, color });
+            // Geschlossene Linie (Umfang): kein Anfang, kein Ende
+            if (!isClosedLine(ann)) {
+                const dotR = ((ann.strokeWidth || 2) + 1.5) * Math.min(sx, sy);
+                for (const p of [pts[0], pts[pts.length - 1]]) {
+                    page.drawCircle({ x: p.x, y: p.y, size: dotR, color });
+                }
             }
             drawn++;
         }
@@ -567,15 +570,7 @@ function drawLegendOnPdfPage(page, T, sx, sy, legendPos, annotations, font, font
 }
 
 function triggerDownload(bytes, filename) {
-    const blob = new Blob([bytes], { type: 'application/pdf' });
-    const url  = URL.createObjectURL(blob);
-    const a    = document.createElement('a');
-    a.href     = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    downloadBlob(new Blob([bytes], { type: 'application/pdf' }), filename);
 }
 
 const safeFileBase = (name) => sanitizeFileBase(name, 'Planli');
@@ -754,8 +749,7 @@ export async function exportReportPdfClient({ pageImageUrls, pageManifest, pageC
                 const sy = thumbH / embImg.height;
 
                 for (const ann of annotations) {
-                    const labelId  = ann.labelId ?? ann.objectLabel ?? 0;
-                    const colorHex = labelMap[labelId]?.color || '#888888';
+                    const colorHex = ann.stroke || labelMap[ann.labelId ?? ann.objectLabel]?.color || '#888888';
                     const color    = hexToRgb(colorHex);
                     const fill     = parseFill(ann.fill, colorHex);
                     const strokeW  = Math.max(0.3, (ann.strokeWidth || 2) * Math.min(sx, sy));

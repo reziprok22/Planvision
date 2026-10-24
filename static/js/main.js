@@ -27,22 +27,18 @@ import { getCachedMipmaps, requestMipmaps } from './mipmaps.js';
 import { summarizeByLabel, legendCells, legendLayout, legendStyle, LEGEND_TITLE, LEGEND_EMPTY } from './legend.js';
 import {
   resetPdfState,
-  getPdfSessionId,
   getPageSettings,
-  getAllPdfPages,
   setPdfSessionId,
   setPageSettings,
   setSourcePdfBlob,
-  getAllSourcePdfBlobs,
   setAllSourcePdfBlobs,
   ensureServerSession,
   autoFontScale,
   getCsrfToken,
+  isClosedLine,
   getPageManifest,
-  setPageManifest,
   getPageEntry,
   getPageIndexById,
-  setCurrentPageId,
   duplicatePageInManifest,
   deletePageFromManifest,
   movePageInManifest,
@@ -69,7 +65,6 @@ import {
   setPageCountProvider,
   setPageRotatableProvider,
   updatePageCountInList,
-  getSessionId as getUploadSessionId,
   buildPageList as rebuildSidebarPageList
 } from './upload-modal.js';
 
@@ -82,8 +77,8 @@ console.log('✅ Fabric.js v6 ES6 modules loaded');
 // nudged off the start point (see calculateLabelPosition) so it doesn't hide the
 // start dot. Implemented by extending Polyline's own _render → the dots move,
 // scale and reload with the line for free, with no separate objects to manage.
-// (Needs objectCaching:false so the dots never clip at the bbox — now the global
-// default, see below; the explicit settings on lines stay as a safeguard.)
+// (Needs objectCaching:false so the dots never clip at the bbox — the global
+// default, see below.)
 const _polylineRender = Polyline.prototype._render;
 Polyline.prototype._render = function (ctx) {
   _polylineRender.call(this, ctx);
@@ -106,12 +101,7 @@ Polyline.prototype._render = function (ctx) {
 // Schliessen am Startpunkt. Bleibt eine Linie (Länge, kein Inneres, Trefferprüfung
 // nur auf dem Strich) — kein eigenes Format-Feld, alte Dateien/Export unverändert.
 // isOpen() → false sorgt nur für closePath, also eine saubere Ecke am Startpunkt.
-function isClosedLine(obj) {
-  const pts = obj?.points;
-  if (obj?.annotationType !== 'line' || !pts || pts.length < 4) return false;
-  const a = pts[0], b = pts[pts.length - 1];
-  return Math.abs(a.x - b.x) < 1e-6 && Math.abs(a.y - b.y) < 1e-6;
-}
+// isClosedLine liegt in pdf-handler.js (der PDF-Export braucht sie auch).
 const _polylineIsOpen = Polyline.prototype.isOpen;
 Polyline.prototype.isOpen = function () {
   return isClosedLine(this) ? false : _polylineIsOpen.call(this);
@@ -242,13 +232,6 @@ let dupNeedsFinalize = false;      // mouse:up happened before the async inserti
 // (compositor scroll vs. main-thread redraw). Set to 0 to fully disable (then the
 // math below reduces exactly to the viewport-sized buffer behaviour).
 const OVERSCAN = 96;
-
-// DEBUG/Performance-Experiment: Textlabels im Canvas komplett abschalten.
-// false → es werden weder neue Labels erzeugt noch gespeicherte geladen/gezeichnet.
-// Ergebnistabelle, PDF-Export (labelText) und Nummerierung bleiben unberührt, weil
-// createSingleTextLabel labelText/displayIndex weiterhin auf der Annotation setzt.
-// Zum Wiedereinschalten auf true setzen. NUR zum Messen gedacht.
-const SHOW_TEXT_LABELS = true;
 
 // Perf: Textlabels während der Zoom-Geste ausblenden. Jeder Zoom-Tick ändert die
 // viewportTransform und invalidiert damit Fabrics Objekt-Cache aller sichtbaren
@@ -387,15 +370,6 @@ function markCanvasLoaded(seq) {
 // Debounced table update
 let updateTableTimeout = null;
 
-// Utility Functions
-/**
- * Convert points array to Fabric.js format
- */
-function convertPointsToFabric(points) {
-  return points.map(p => ({ x: p.x, y: p.y }));
-}
-
-
 function getLabel(labelId) {
   const label = getLabelById(labelId);
   return {
@@ -434,10 +408,11 @@ function specBBox(a) {
 
 /**
  * Suppress AI annotations that overlap each other, keeping the highest-confidence
- * one (greedy NMS by score). Needed because the backend only de-duplicates within
- * a class, but here every prediction is relabeled to the single "Erkennen als"
- * target — so two boxes the model emitted as different classes at the same spot
- * would otherwise both survive as duplicates of that label.
+ * one (greedy NMS by score). Stammt aus der Zeit des 6-Klassen-Modells (Boxen
+ * verschiedener Klassen am selben Ort). Das Kachel-Modell hat nur noch eine Klasse
+ * und merge_tiles macht serverseitig schon NMS (IoU 0.5, Überdeckung 0.6); das
+ * hier ist strenger (0.3 / 0.5) und wirkt deshalb noch als zweites Sieb. Beim
+ * Entfernen prüfen, ob dann in Fensterbändern Doppeltreffer stehen bleiben.
  */
 function dedupeAnnotationsByScore(anns) {
   const sorted = [...anns].sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
@@ -1037,20 +1012,11 @@ function loadCanvasData(canvasData) {
     objects.forEach(annotation => {
       if (!annotation) return;
       annotation.set({ objectType: 'annotation', selectable: true, evented: true });
-      // Lines draw endpoint dots in _render → disable caching so they don't clip.
-      if (annotation.type === 'polyline') annotation.set('objectCaching', false);
       canvas.add(annotation);
     });
 
     const savedLabels = canvasData.canvas_text_labels;
-    if (!SHOW_TEXT_LABELS) {
-      // Perf-Experiment: gespeicherte Labels NICHT laden/zeichnen. Trotzdem pro
-      // Annotation labelText/displayIndex setzen (batch → kein Canvas-Objekt, kein
-      // Render), damit Tabelle, Nummerierung und PDF-Export stimmen.
-      objects.filter(Boolean).forEach(annotation => createSingleTextLabel(annotation, { batch: true }));
-      applyLayerOrdering();
-      canvas.requestRenderAll();
-    } else if (savedLabels?.length > 0) {
+    if (savedLabels?.length > 0) {
       // Restore text labels at their saved positions (preserves user moves).
       // Font size is NOT taken from the save but re-derived from the page size,
       // so saves from before the auto font scale render consistently.
@@ -1139,95 +1105,31 @@ function loadCanvasData(canvasData) {
 
 
 /**
- * Convert predictions to canvas data format (for new uploads only)
+ * KI-Treffer → serialisierte Rechteck-Annotationen. Der Server liefert nur Boxen
+ * ({ box: [x1, y1, x2, y2], label, score }); alle Treffer werden zum gewählten
+ * „Erkennen als“-Label, ohne Auswahl zur Modell-Klasse.
  */
-function convertPredictionsToCanvasData(predictions, pageId = currentPageId) {
-  if (!predictions || predictions.length === 0) {
-    return {
-      page_id: pageId,
-      canvas_annotations: [],
-      annotation_count: 0,
-      canvas_available: true
-    };
-  }
-  
-  // Target label from the "Erkennen als" select in the Analyse-Einstellungen;
-  // falls back to the model's class id if the select is missing/empty
-  const aiSelect = document.getElementById('aiLabelSelect');
-  const targetLabelId = aiSelect?.value ? parseInt(aiSelect.value) : null;
-
-  // Convert predictions to Fabric.js serializable format
-  const canvasAnnotations = predictions.map((pred, index) => {
+function predictionsToAnnotations(predictions, targetLabelId) {
+  return (predictions || []).filter(pred => pred.box).map(pred => {
     const labelId = targetLabelId ?? (pred.label || 1);
-    const fullLabel = resolveAnnotationLabel(labelId);
-
-    if (pred.box || pred.bbox) {
-      // Rectangle from bounding box
-      const [x1, y1, x2, y2] = pred.box || pred.bbox;
-
-      return {
-        type: 'rect',
-        objectType: 'annotation',
-        annotationType: 'rectangle',
-        left: x1,
-        top: y1,
-        width: x2 - x1,
-        height: y2 - y1,
-        ...labelStyleFor(fullLabel, 'rectangle'),
-        labelId: labelId,
-        objectLabel: labelId,
-        score: pred.score ?? 0,
-        displayIndex: index + 1,
-        userCreated: false,
-        selectable: true,
-        evented: true
-      };
-    } else if (pred.annotationType === 'polygon' && pred.points) {
-      // Polygon from points
-      const fabricPoints = convertPointsToFabric(pred.points);
-
-      return {
-        type: 'polygon',
-        objectType: 'annotation',
-        annotationType: 'polygon',
-        points: fabricPoints,
-        ...labelStyleFor(fullLabel, 'polygon'),
-        labelId: labelId,
-        objectLabel: labelId,
-        score: pred.score ?? 0,
-        displayIndex: index + 1,
-        userCreated: false,
-        selectable: true,
-        evented: true
-      };
-    } else if (pred.annotationType === 'line' && pred.points) {
-      // Line from points
-      const fabricPoints = convertPointsToFabric(pred.points);
-
-      return {
-        type: 'polyline',
-        objectType: 'annotation',
-        annotationType: 'line',
-        points: fabricPoints,
-        ...labelStyleFor(fullLabel, 'line'),
-        labelId: labelId,
-        objectLabel: labelId,
-        score: pred.score ?? 0,
-        displayIndex: index + 1,
-        userCreated: false,
-        selectable: true,
-        evented: true
-      };
-    }
-  }).filter(Boolean);
-  
-  return {
-    page_id: pageId,
-    canvas_annotations: canvasAnnotations,
-    annotation_count: canvasAnnotations.length,
-    canvas_available: true,
-    saved_at: new Date().toISOString()
-  };
+    const [x1, y1, x2, y2] = pred.box;
+    return {
+      type: 'rect',
+      objectType: 'annotation',
+      annotationType: 'rectangle',
+      left: x1,
+      top: y1,
+      width: x2 - x1,
+      height: y2 - y1,
+      ...labelStyleFor(resolveAnnotationLabel(labelId), 'rectangle'),
+      labelId,
+      objectLabel: labelId,
+      score: pred.score ?? 0,
+      userCreated: false,
+      selectable: true,
+      evented: true,
+    };
+  });
 }
 
 
@@ -2206,7 +2108,6 @@ async function applyHistoryState(stateJson) {
     const objects = await util.enlivenObjects(annotations);
     for (const obj of objects) {
       obj.set({ selectable: currentTool === 'select' && !READ_ONLY, evented: currentTool === 'select' && !READ_ONLY });
-      if (obj.type === 'polyline') obj.set('objectCaching', false);
       canvas.add(obj);
       obj.setCoords();
     }
@@ -4231,7 +4132,6 @@ function buildDimensionGroup(dimData) {
     hasControls: false,       // move only — no resize/rotate handles
     hasBorders: true,
     lockScalingX: true, lockScalingY: true, lockRotation: true,
-    objectCaching: false,
   });
   // Canonical geometry (image px) — single source of truth for save/PDF/refresh.
   // `text` is stored too so the PDF export (no access to the scale inputs) can
@@ -4627,12 +4527,11 @@ function createSingleTextLabel(annotation, { batch = false } = {}) {
   const labelText = buildLabelText(annotation);
   annotation.set('labelText', labelText);
 
-  // Labels aus (Perf-Experiment oder Beschriftung des Labels im Label-Manager
-  // ausgeschaltet) → kein Text-Objekt erzeugen (labelText oben bleibt gesetzt,
+  // Beschriftung des Labels im Label-Manager ausgeschaltet → kein Text-Objekt erzeugen (labelText oben bleibt gesetzt,
   // daher funktionieren Tabelle und PDF-Export weiter). Tabellen-/Summary-
   // Updates im Nicht-Batch-Fall trotzdem ausführen.
   const style = textLabelStyleFor(annotation, getTextLabelFontScale());
-  if (!SHOW_TEXT_LABELS || !style) {
+  if (!style) {
     if (!batch) {
       applyLayerOrdering();   // keep new annotations behind dimensions/text notes
       canvas.renderAll();
@@ -4685,7 +4584,7 @@ function updateLinkedTextLabelPosition(annotation) {
 
   // Inhalt hängt am Label der Annotation (Label-Manager, Typwechsel)
   const style = textLabelStyleFor(annotation, getTextLabelFontScale());
-  if (!style || !SHOW_TEXT_LABELS) {
+  if (!style) {
     if (textLabel) canvas.remove(textLabel);
     return;
   }
@@ -4929,7 +4828,6 @@ function setCurrentPage(pageId) {
 
     // Switch to new page
     currentPageId = pageId;
-    setCurrentPageId(pageId);
     console.log(`Switched to page ${currentPageId}`);
   }
 }
@@ -4942,7 +4840,6 @@ function initializePageCanvasData(projectCanvasData) {
   // Multi-page format: load all pages (keyed by pageId)
   pageCanvasData = { ...projectCanvasData.pages };
   currentPageId = getPageManifest()[0]?.id ?? null;
-  setCurrentPageId(currentPageId);
   // Clear the previous project's canvas immediately (mirrors onUploadReady):
   // its annotations must never linger visibly or be collected into the new data.
   if (canvas) canvas.clear();
@@ -5073,8 +4970,7 @@ async function analyzeCurrentPage() {
 
       // New AI annotations: first drop AI-vs-AI duplicates (keep highest score),
       // then drop those overlapping a same-label user annotation
-      const aiData = convertPredictionsToCanvasData(data.predictions, analyzePageId);
-      const dedupedAi = dedupeAnnotationsByScore(aiData.canvas_annotations);
+      const dedupedAi = dedupeAnnotationsByScore(predictionsToAnnotations(data.predictions, targetLabelId));
       const filteredAi = dedupedAi.filter(a => {
         const box = specBBox(a);
         return !box || !userBoxes.some(u => boxesOverlap(box, u));
@@ -5180,22 +5076,10 @@ async function initApp() {
     // even for pages the user never opens (lazy init previously left them blank,
     // which dropped their real format on reload). DPI/scale/AI-label use the same
     // UI defaults that page 1 gets on first visit.
-    const initialSettings = {};
-    for (const entry of getPageManifest()) {
-      initialSettings[entry.id] = {
-        format_width:  entry.width_mm  ?? 210,
-        format_height: entry.height_mm ?? 297,
-        dpi:           parseFloat(document.getElementById('dpi')?.value)        || 150,
-        plan_scale:    parseFloat(document.getElementById('planScale')?.value)  || 100,
-        ai_label:      parseInt(document.getElementById('aiLabelSelect')?.value) || null,
-      };
-    }
-    setPageSettings(initialSettings);
+    setPageSettings(Object.fromEntries(getPageManifest().map(e => [e.id, newPageSettings(e)])));
 
     // Track original PDF blob (source 1) so it can be included in ZIP saves and PDF export
-    if (uploadInfo.is_pdf && uploadInfo.original_file) {
-      setSourcePdfBlob(1, uploadInfo.original_file);
-    }
+    setSourcePdfBlob(1, uploadInfo.original_file);
     if (canvas) canvas.clear();
 
     // Show results section + enable toolbar
@@ -5256,17 +5140,27 @@ async function initApp() {
     if (analyzeBtn) analyzeBtn.disabled = true;
   };
 
-  /** Persist current UI field values into pageSettings for the given page. */
-  function saveCurrentPageSettings(pageId) {
-    if (pageId == null) return;
-    const current = getPageSettings();
-    current[pageId] = {
+  /** Seiten-Einstellungen aus den (versteckten) Feldern der offenen Seite. */
+  function pageSettingsFromUI() {
+    return {
       format_width:  parseFloat(document.getElementById('formatWidth')?.value)  || 210,
       format_height: parseFloat(document.getElementById('formatHeight')?.value) || 297,
       dpi:           parseFloat(document.getElementById('dpi')?.value)           || 150,
       plan_scale:    parseFloat(document.getElementById('planScale')?.value)     || 100,
       ai_label:      parseInt(document.getElementById('aiLabelSelect')?.value)   || null
     };
+  }
+
+  /** Einstellungen einer neuen Seite: ihr PDF-Format, sonst wie die offene Seite. */
+  function newPageSettings(entry) {
+    return { ...pageSettingsFromUI(), format_width: entry.width_mm ?? 210, format_height: entry.height_mm ?? 297 };
+  }
+
+  /** Persist current UI field values into pageSettings for the given page. */
+  function saveCurrentPageSettings(pageId) {
+    if (pageId == null) return;
+    const current = getPageSettings();
+    current[pageId] = pageSettingsFromUI();
     setPageSettings(current);
   }
 
@@ -5393,15 +5287,7 @@ async function initApp() {
   window.onPagesAppended = function(newEntries, { navigate = true } = {}) {
     if (!newEntries || !newEntries.length) return;
     const settings = getPageSettings();
-    for (const entry of newEntries) {
-      settings[entry.id] = {
-        format_width:  entry.width_mm  ?? 210,
-        format_height: entry.height_mm ?? 297,
-        dpi:           parseFloat(document.getElementById('dpi')?.value)        || 150,
-        plan_scale:    parseFloat(document.getElementById('planScale')?.value)  || 100,
-        ai_label:      parseInt(document.getElementById('aiLabelSelect')?.value) || null,
-      };
-    }
+    for (const entry of newEntries) settings[entry.id] = newPageSettings(entry);
     setPageSettings(settings);
     setProjectDirty(true); // angehängte Seiten sind Teil des Projekts → speicherwürdig
     if (navigate) navigateToPageNoAnalysis(newEntries[0].id);
@@ -5413,6 +5299,12 @@ async function initApp() {
    * operation on the currently active page picks up its latest state.
    */
   function handlePageAction(action, pageId, value) {
+    // Löschen und Drehen laufen wie bei der Mehrfachauswahl
+    if (action === 'delete' || action === 'rotate') {
+      handlePagesAction(action, [pageId]);
+      return;
+    }
+
     // Umbenennen ändert nur das Manifest — kein Canvas-Flush, kein Seitenwechsel
     if (action === 'rename') {
       if (renamePageInManifest(pageId, value)) setProjectDirty(true);
@@ -5429,38 +5321,6 @@ async function initApp() {
       setProjectDirty(true);
       rebuildSidebarPageList();
       navigateToPageNoAnalysis(newEntry.id);
-      return;
-    }
-
-    if (action === 'delete') {
-      const position = getPageIndexById(pageId);
-      const name = getPageEntry(pageId)?.name;
-      const title = name ? `Seite ${position} („${name}“)` : `Seite ${position}`;
-      if (!confirm(`${title} wirklich löschen?`)) return;
-
-      const wasCurrent = pageId === currentPageId;
-      let fallbackId = null;
-      if (wasCurrent) {
-        const manifest = getPageManifest();
-        const idx = manifest.findIndex(e => e.id === pageId);
-        fallbackId = manifest[idx + 1]?.id ?? manifest[idx - 1]?.id ?? null;
-      }
-      if (!deletePageFromManifest(pageId)) {
-        alert('Die letzte Seite kann nicht gelöscht werden.');
-        return;
-      }
-      delete pageCanvasData[pageId];
-      setProjectDirty(true);
-      rebuildSidebarPageList();
-      if (wasCurrent && fallbackId) {
-        currentPageId = null; // force a real switch even though the id looks "new" to us
-        navigateToPageNoAnalysis(fallbackId);
-      }
-      return;
-    }
-
-    if (action === 'rotate') {
-      rotatePages([pageId]);
       return;
     }
 
@@ -5532,11 +5392,17 @@ async function initApp() {
       const manifest = getPageManifest();
       const doomed = new Set(pageIds);
       if (manifest.every(e => doomed.has(e.id))) {
-        alert('Mindestens eine Seite muss bleiben.');
+        alert(manifest.length === 1 ? 'Die letzte Seite kann nicht gelöscht werden.' : 'Mindestens eine Seite muss bleiben.');
         return;
       }
       const n = pageIds.length;
-      if (!confirm(n === 1 ? '1 Seite wirklich löschen?' : `${n} Seiten wirklich löschen?`)) return;
+      let question = `${n} Seiten wirklich löschen?`;
+      if (n === 1) {
+        const name = getPageEntry(pageIds[0])?.name;
+        const position = getPageIndexById(pageIds[0]);
+        question = `${name ? `Seite ${position} („${name}“)` : `Seite ${position}`} wirklich löschen?`;
+      }
+      if (!confirm(question)) return;
 
       // Ist die offene Seite dabei: auf die nächste verbleibende, sonst die vorherige
       let fallbackId = null;
@@ -5948,23 +5814,10 @@ async function initApp() {
   
   // Initialize project management module
   setupProject({
-    projectList: document.getElementById('projectList'),
     saveProjectBtn: document.getElementById('saveProjectBtn'),
     loadProjectBtn: document.getElementById('loadProjectBtn'),
     exportPdfBtn: document.getElementById('exportPdfBtn'),
     exportAnnotatedPdfBtn: document.getElementById('exportAnnotatedPdfBtn')
-  }, {
-    pdfModule: {
-      getPdfSessionId,
-      getPageSettings,
-      getAllPdfPages,
-      getPageManifest,
-      setPdfSessionId,
-      setPageSettings,
-      setPageManifest,
-      getAllSourcePdfBlobs,
-      setAllSourcePdfBlobs
-    }
   });
 
   // Einführungs-Modal (zeigt sich beim ersten Besuch automatisch)
@@ -5994,7 +5847,6 @@ async function initApp() {
       return null;
     }
   };
-  window.getUploadModalSessionId = () => getUploadSessionId();
 
   // Used by pdf-export-client.js via project.js and labels.js.
   // Read-only: callers that need the live canvas included must call
