@@ -254,6 +254,10 @@ let onPageActionCallback  = null; // (action, pageId, value?) => void — duplic
 export function setOnPageClick(fn)   { onPageClickCallback = fn; }
 export function setOnScaleChange(fn) { onScaleChangeCallback = fn; }
 export function setOnPageAction(fn)  { onPageActionCallback = fn; }
+// (action, pageIds[]) => Promise|void — Aktionen auf die Mehrfachauswahl
+// (duplicate/delete/rotate; reorder: pageIds = neue Reihenfolge aller Seiten)
+let onPagesActionCallback = null;
+export function setOnPagesAction(fn) { onPagesActionCallback = fn; }
 
 // (pageId) => Anzahl Annotationen der Seite — main.js kennt Canvas und Seitendaten
 let pageCountProvider = null;
@@ -286,6 +290,7 @@ export function setupUploadModal() {
 
     setupPageSorting();
     setupPagePreview();
+    setupPageSelection();
 
     if (!dropZone || !fileInput) {
         console.warn('Upload handler: DOM elements not found');
@@ -374,6 +379,7 @@ function resetUploadModal() {
     currentFileName    = '';
     clearThumbCache();
     clearMipmapCache();
+    clearPageSelection();
 
     if (dropZone)       dropZone.style.display   = 'block';
     if (fileInfo)       fileInfo.style.display    = 'none';
@@ -690,10 +696,13 @@ export function buildPageList() {
         li.innerHTML = `
             <span class="page-drag-handle" aria-hidden="true" title="Ziehen zum Verschieben">⋮⋮</span>
             <span class="page-pos">${position}</span>
-            <img class="page-thumb"
-                 data-src="${entry.imageUrl || ''}"
-                 data-image-url="${entry.imageUrl || ''}"
-                 alt="Seite ${position}">
+            <span class="page-thumb-wrap">
+                <img class="page-thumb"
+                     data-src="${entry.imageUrl || ''}"
+                     data-image-url="${entry.imageUrl || ''}"
+                     alt="Seite ${position}">
+                <input type="checkbox" class="page-select" title="Seite auswählen (Shift: Bereich)" aria-label="Seite ${position} auswählen">
+            </span>
             <span class="page-label">
                 <span class="page-title-row">
                     <span class="page-title" title="Doppelklick zum Umbenennen"><span class="page-name${entry.name ? '' : ' is-default'}">${entry.name ? '' : title}</span></span>
@@ -828,7 +837,20 @@ export function buildPageList() {
             if (onPageActionCallback) onPageActionCallback(btn.dataset.action, entry.id);
         });
 
-        li.addEventListener('click', () => {
+        // Auswahl: Checkbox, oder Ctrl/Cmd- bzw. Shift-Klick auf die Zeile (wie im
+        // Dateimanager) — beides wechselt die Seite nicht
+        // (Häkchen und Hervorhebung setzt syncSelectionUI am Ende)
+        const selectBox = li.querySelector('.page-select');
+        selectBox.addEventListener('click', e => {
+            e.stopPropagation();
+            selectPage(entry.id, selectBox.checked, e.shiftKey);
+        });
+
+        li.addEventListener('click', e => {
+            if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                selectPage(entry.id, !selectedPageIds.has(entry.id), e.shiftKey);
+                return;
+            }
             if (onPageClickCallback) onPageClickCallback(entry.id);
         });
 
@@ -846,7 +868,204 @@ export function buildPageList() {
     // Restore highlight (rebuilds tear down and recreate all <li> nodes)
     if (activeId) setActivePageInList(activeId);
 
+    // Gelöschte Seiten fallen aus der Auswahl
+    for (const id of [...selectedPageIds]) {
+        if (!manifest.some(e => e.id === id)) selectedPageIds.delete(id);
+    }
+    syncSelectionUI();
+
     pageListSection.style.display = 'block';
+}
+
+// ── Mehrfachauswahl ──────────────────────────────────────────────────
+// Ausgewählt wird per Seiten-ID; die Auswahl übersteht so jeden Neuaufbau der
+// Liste (Umsortieren, Duplizieren …). Die offene Seite ist davon unabhängig.
+const selectedPageIds = new Set();
+let selectAnchorId = null;   // Ausgangspunkt für Shift-Klick
+let bulkBusy = false;
+
+/** Auswahl aufheben (Projektwechsel, Reset, Escape, ×). */
+export function clearPageSelection() {
+    selectedPageIds.clear();
+    selectAnchorId = null;
+    syncSelectionUI();
+}
+
+/** Auswahl ersetzen, z.B. durch die frisch duplizierten Seiten. */
+export function setPageSelection(ids) {
+    selectedPageIds.clear();
+    for (const id of ids) selectedPageIds.add(id);
+    selectAnchorId = ids[ids.length - 1] ?? null;
+    syncSelectionUI();
+}
+
+/** Ausgewählte IDs in Anzeigereihenfolge. */
+function selectedIdsInOrder() {
+    return getPageManifest().map(e => e.id).filter(id => selectedPageIds.has(id));
+}
+
+/**
+ * Eine Seite (oder mit range den Bereich vom letzten Klick bis hierher) aus-
+ * oder abwählen — der ganze Bereich bekommt den Zustand der angeklickten Seite.
+ */
+function selectPage(id, on, range) {
+    const ids = getPageManifest().map(e => e.id);
+    let targets = [id];
+    if (range && selectAnchorId != null && ids.includes(selectAnchorId)) {
+        const a = ids.indexOf(selectAnchorId), b = ids.indexOf(id);
+        targets = ids.slice(Math.min(a, b), Math.max(a, b) + 1);
+    }
+    for (const t of targets) {
+        if (on) selectedPageIds.add(t); else selectedPageIds.delete(t);
+    }
+    selectAnchorId = id;
+    syncSelectionUI();
+}
+
+/** Checkboxen, Zeilen-Hervorhebung, "alle"-Checkbox und Aktionsleiste nachziehen. */
+function syncSelectionUI() {
+    const total = getPageManifest().length;
+    const ids = selectedIdsInOrder();
+    const n = ids.length;
+
+    pageList?.classList.toggle('has-selection', n > 0);
+    pageList?.querySelectorAll('.page-list-item').forEach(li => {
+        const on = selectedPageIds.has(li.dataset.pageId);
+        li.classList.toggle('selected', on);
+        const box = li.querySelector('.page-select');
+        if (box) box.checked = on;
+    });
+
+    const all = document.getElementById('pageSelectAll');
+    if (all) {
+        all.checked = total > 0 && n === total;
+        all.indeterminate = n > 0 && n < total;
+        all.title = all.checked ? 'Auswahl aufheben' : 'Alle Seiten auswählen';
+    }
+
+    const bar = document.getElementById('pageBulkBar');
+    if (!bar) return;
+    bar.hidden = n === 0;
+    bar.classList.toggle('busy', bulkBusy);
+    if (n === 0) return;
+    document.getElementById('pageBulkCount').textContent =
+        n === 1 ? '1 Seite ausgewählt' : `${n} Seiten ausgewählt`;
+
+    // Massstab: gemeinsamer Wert, sonst "gemischt"
+    const scales = new Set(ids.map(id => parseFloat(getPageSettings()[id]?.plan_scale) || 100));
+    const select = document.getElementById('pageBulkScale');
+    const custom = document.getElementById('pageBulkScaleCustom');
+    if (select && document.activeElement !== select && document.activeElement !== custom) {
+        const common = scales.size === 1 ? [...scales][0] : null;
+        const opts = [...COMMON_SCALES];
+        if (common != null && !opts.includes(common)) opts.push(common);
+        opts.sort((a, b) => a - b);
+        select.innerHTML =
+            (common == null ? '<option value="" selected disabled>gemischt</option>' : '') +
+            opts.map(s => `<option value="${s}"${s === common ? ' selected' : ''}>1:${s}</option>`).join('') +
+            '<option value="custom">Eigener…</option>';
+        custom.hidden = true;
+    }
+
+    syncBulkButtons(ids);
+}
+
+/** Drehen/Löschen der Leiste nur, wenn es für die Auswahl etwas zu tun gibt. */
+function syncBulkButtons(ids = selectedIdsInOrder()) {
+    const rotateBtn = document.querySelector('.page-bulk-btn[data-bulk="rotate"]');
+    const deleteBtn = document.querySelector('.page-bulk-btn[data-bulk="delete"]');
+    if (rotateBtn) {
+        const turnable = ids.filter(id => pageRotatableProvider?.(id) ?? true).length;
+        rotateBtn.disabled = turnable === 0;
+        rotateBtn.title = window.PLANLI_READ_ONLY ? 'Im Nur-Lesen-Modus nicht verfügbar'
+            : turnable === 0 ? 'Nur Seiten ohne Annotationen lassen sich drehen'
+            : turnable < ids.length ? `${turnable} von ${ids.length} Seiten drehen (die übrigen enthalten Annotationen)`
+            : 'Ausgewählte Seiten drehen (90° im Uhrzeigersinn)';
+    }
+    if (deleteBtn) {
+        const all = ids.length >= getPageManifest().length;
+        deleteBtn.disabled = all;
+        deleteBtn.title = all ? 'Mindestens eine Seite muss bleiben' : 'Ausgewählte Seiten löschen';
+    }
+}
+
+async function runBulkAction(action) {
+    const ids = selectedIdsInOrder();
+    if (bulkBusy || !ids.length || !onPagesActionCallback) return;
+    bulkBusy = true;
+    syncSelectionUI();
+    try {
+        await onPagesActionCallback(action, ids);
+    } finally {
+        bulkBusy = false;
+        syncSelectionUI();
+    }
+}
+
+/** Einen Massstab für alle ausgewählten Seiten übernehmen (wie einzeln gesetzt). */
+function applyBulkScale(value) {
+    if (!(value > 0) || !Number.isFinite(value)) return;
+    for (const id of selectedIdsInOrder()) {
+        if ((parseFloat(getPageSettings()[id]?.plan_scale) || 100) === value) continue;
+        setPageScaleInSidebar(id, value);
+        if (onScaleChangeCallback) onScaleChangeCallback(id, value);
+    }
+}
+
+function setupPageSelection() {
+    const all = document.getElementById('pageSelectAll');
+    all?.addEventListener('change', () => {
+        // "alle" an, sobald nicht schon alles ausgewählt ist (auch aus dem Teil-Zustand)
+        const everything = selectedIdsInOrder().length === getPageManifest().length;
+        if (everything) clearPageSelection();
+        else setPageSelection(getPageManifest().map(e => e.id));
+    });
+
+    const bar = document.getElementById('pageBulkBar');
+    if (!bar) return;
+    bar.addEventListener('click', e => {
+        const btn = e.target.closest('.page-bulk-btn');
+        if (!btn || btn.disabled) return;
+        if (btn.dataset.bulk === 'clear') clearPageSelection();
+        else runBulkAction(btn.dataset.bulk);
+    });
+    // Annotationen auf der offenen Seite können sich seit dem Auswählen geändert haben
+    bar.addEventListener('mouseenter', () => syncBulkButtons());
+
+    const select = document.getElementById('pageBulkScale');
+    const custom = document.getElementById('pageBulkScaleCustom');
+    select.addEventListener('change', () => {
+        if (select.value === 'custom') {
+            custom.value = '';
+            custom.hidden = false;
+            custom.focus();
+            return;
+        }
+        applyBulkScale(parseFloat(select.value));
+        select.blur();
+        syncSelectionUI();
+    });
+    let cancelling = false;
+    custom.addEventListener('keydown', e => {
+        e.stopPropagation();   // Editor-Hotkeys nicht auslösen
+        if (e.key === 'Enter') custom.blur();
+        if (e.key === 'Escape') { cancelling = true; custom.blur(); cancelling = false; }
+    });
+    custom.addEventListener('blur', () => {
+        // Leer, ungültig oder Escape: nichts übernehmen, Leiste zeigt wieder den Stand
+        if (!cancelling) applyBulkScale(parseFloat(custom.value));
+        custom.hidden = true;
+        syncSelectionUI();
+    });
+
+    // Escape hebt die Auswahl auf, solange der Fokus in der Seitenliste liegt
+    // (sonst gehört Escape dem Canvas — Zeichnen abbrechen o.ä.)
+    pageListSection?.addEventListener('keydown', e => {
+        if (e.key !== 'Escape' || !selectedPageIds.size) return;
+        if (e.target.closest?.('.page-name-input, .page-scale-control, #pageBulkScaleCustom')) return;
+        clearPageSelection();
+        e.target.blur?.();
+    });
 }
 
 /**
@@ -866,9 +1085,43 @@ function setupPageSorting() {
         fallbackOnBody: true,
         ghostClass: 'page-sort-ghost',
         dragClass: 'page-sort-drag',
+        onStart: evt => {
+            // Gezogen wird eine ausgewählte Zeile: die ganze Auswahl kommt mit.
+            // Die übrigen ausgewählten Zeilen bleiben gedimmt stehen (ausblenden
+            // liesse die Liste unter dem Cursor springen), die gezogene trägt die Anzahl.
+            // Nur für eine zusammenhängende Auswahl — verstreute Seiten zu einem Block
+            // zusammenzuziehen war verwirrlich; dann wandert nur die gezogene Zeile.
+            const ids = selectedIdsInOrder();
+            if (ids.length < 2 || !selectedPageIds.has(evt.item.dataset.pageId)) return;
+            const all = getPageManifest().map(e => e.id);
+            const first = all.indexOf(ids[0]);
+            if (all.indexOf(ids[ids.length - 1]) - first !== ids.length - 1) return;
+            pageList.querySelectorAll('.page-list-item.selected').forEach(li => {
+                if (li !== evt.item) li.classList.add('page-sort-carried');
+            });
+            const badge = document.createElement('span');
+            badge.className = 'page-sort-badge';
+            badge.textContent = `${ids.length} Seiten`;
+            Sortable.ghost?.appendChild(badge);
+        },
         onEnd: evt => {
-            if (evt.oldIndex === evt.newIndex) return;
-            if (onPageActionCallback) onPageActionCallback('move', evt.item.dataset.pageId, evt.newIndex);
+            const carried = pageList.querySelectorAll('.page-sort-carried');
+            carried.forEach(li => li.classList.remove('page-sort-carried'));
+            if (!carried.length) {
+                if (evt.oldIndex === evt.newIndex) return;
+                if (onPageActionCallback) onPageActionCallback('move', evt.item.dataset.pageId, evt.newIndex);
+                return;
+            }
+            // Neue Reihenfolge aus dem DOM: die Auswahl landet als Block (in ihrer
+            // bisherigen Reihenfolge) dort, wo die gezogene Zeile abgelegt wurde
+            const dragged = evt.item.dataset.pageId;
+            const moving = selectedIdsInOrder();
+            const order = [...pageList.querySelectorAll('.page-list-item')]
+                .map(li => li.dataset.pageId)
+                .filter(id => id === dragged || !selectedPageIds.has(id))
+                .flatMap(id => id === dragged ? moving : [id]);
+            if (onPagesActionCallback) onPagesActionCallback('reorder', order);
+            else buildPageList();
         },
     });
 }
@@ -958,6 +1211,7 @@ export function initSidebarFromProject(projectName) {
   // direkt aus der Projektübersicht heraus gewechselt werden, ohne Reset)
   clearThumbCache();
   clearMipmapCache();
+  clearPageSelection();
 
   showFileInfo(projectName);
   buildPageList();

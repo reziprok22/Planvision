@@ -44,6 +44,7 @@ import {
   deletePageFromManifest,
   movePageInManifest,
   movePageToIndex,
+  setPageOrder,
   renamePageInManifest,
   rotatePageInManifest,
   warmUpDetection,
@@ -58,6 +59,8 @@ import {
   setOnPageClick,
   setOnScaleChange,
   setOnPageAction,
+  setOnPagesAction,
+  setPageSelection,
   setActivePageInList,
   setPageScaleInSidebar,
   setPageCountProvider,
@@ -5689,18 +5692,8 @@ async function initApp() {
     saveCurrentPageSettings(currentPageId);
 
     if (action === 'duplicate') {
-      const newEntry = duplicatePageInManifest(pageId);
+      const newEntry = duplicatePageWithData(pageId);
       if (!newEntry) return;
-      // Full duplicate — Massstab, Annotationen, Legende etc. — see CLAUDE.md
-      // "Seiten-Management": each entry is independent after this.
-      if (pageCanvasData[pageId]) {
-        pageCanvasData[newEntry.id] = structuredClone(pageCanvasData[pageId]);
-      }
-      const settings = getPageSettings();
-      if (settings[pageId]) {
-        settings[newEntry.id] = structuredClone(settings[pageId]);
-        setPageSettings(settings);
-      }
       setProjectDirty(true);
       rebuildSidebarPageList();
       navigateToPageNoAnalysis(newEntry.id);
@@ -5735,7 +5728,7 @@ async function initApp() {
     }
 
     if (action === 'rotate') {
-      rotatePage(pageId);
+      rotatePages([pageId]);
       return;
     }
 
@@ -5754,41 +5747,143 @@ async function initApp() {
   }
   
   /**
-   * Seite 90° im Uhrzeigersinn drehen — nur ohne gezeichneten Inhalt (die
-   * Sidebar graut den Knopf sonst aus, hier nochmals geprüft). Nicht in der
+   * Seite direkt hinter sich duplizieren, samt Massstab, Annotationen, Legende
+   * usw. — danach ist jede Seite unabhängig. Gibt den neuen Manifest-Eintrag zurück.
+   * Der Canvas der offenen Seite muss vorher gesichert sein.
+   */
+  function duplicatePageWithData(pageId) {
+    const newEntry = duplicatePageInManifest(pageId);
+    if (!newEntry) return null;
+    if (pageCanvasData[pageId]) {
+      pageCanvasData[newEntry.id] = structuredClone(pageCanvasData[pageId]);
+    }
+    const settings = getPageSettings();
+    if (settings[pageId]) {
+      settings[newEntry.id] = structuredClone(settings[pageId]);
+      setPageSettings(settings);
+    }
+    return newEntry;
+  }
+
+  /**
+   * Aktionen auf mehrere Seiten (Mehrfachauswahl in der Seitenliste), pageIds in
+   * Anzeigereihenfolge. Wie die Einzelaktionen nicht in der Undo-Historie, und
+   * anders als dort ohne Seitenwechsel — die offene Seite bleibt offen, ausser
+   * sie wird gelöscht. Den Massstab setzt die Sidebar selbst Seite für Seite.
+   */
+  async function handlePagesAction(action, pageIds) {
+    if (!pageIds.length) return;
+
+    // Auswahl als Block verschoben: pageIds = neue Reihenfolge aller Seiten.
+    // Neu aufbauen auch ohne Änderung — Sortable hat die Zeilen im DOM schon umgestellt
+    if (action === 'reorder') {
+      if (setPageOrder(pageIds)) setProjectDirty(true);
+      rebuildSidebarPageList();
+      return;
+    }
+
+    saveCurrentPageCanvasData(currentPageId);
+    saveCurrentPageSettings(currentPageId);
+
+    if (action === 'duplicate') {
+      // Jede Kopie direkt hinter ihr Original; danach sind die Kopien ausgewählt,
+      // damit sich z.B. gleich ihr Massstab setzen lässt
+      const copies = pageIds.map(duplicatePageWithData).filter(Boolean);
+      if (!copies.length) return;
+      setProjectDirty(true);
+      setPageSelection(copies.map(e => e.id));
+      rebuildSidebarPageList();
+      return;
+    }
+
+    if (action === 'delete') {
+      const manifest = getPageManifest();
+      const doomed = new Set(pageIds);
+      if (manifest.every(e => doomed.has(e.id))) {
+        alert('Mindestens eine Seite muss bleiben.');
+        return;
+      }
+      const n = pageIds.length;
+      if (!confirm(n === 1 ? '1 Seite wirklich löschen?' : `${n} Seiten wirklich löschen?`)) return;
+
+      // Ist die offene Seite dabei: auf die nächste verbleibende, sonst die vorherige
+      let fallbackId = null;
+      if (doomed.has(currentPageId)) {
+        const idx = manifest.findIndex(e => e.id === currentPageId);
+        fallbackId = manifest.slice(idx + 1).find(e => !doomed.has(e.id))?.id
+          ?? manifest.slice(0, idx).reverse().find(e => !doomed.has(e.id))?.id
+          ?? null;
+      }
+      for (const id of pageIds) {
+        if (deletePageFromManifest(id)) delete pageCanvasData[id];
+      }
+      setProjectDirty(true);
+      rebuildSidebarPageList();
+      if (fallbackId) {
+        currentPageId = null; // force a real switch, siehe Einzel-Löschen
+        navigateToPageNoAnalysis(fallbackId);
+      }
+      return;
+    }
+
+    if (action === 'rotate') {
+      await rotatePages(pageIds);
+    }
+  }
+
+  /**
+   * Seiten 90° im Uhrzeigersinn drehen — nur ohne gezeichneten Inhalt (die
+   * Sidebar graut den Knopf sonst aus, hier nochmals geprüft; aus einer
+   * Mehrfachauswahl werden solche Seiten übersprungen). Nacheinander, weil jede
+   * Drehung ein Seitenbild im Speicher neu kodiert (A0 ≈ 140 MB). Nicht in der
    * Undo-Historie, wie die übrigen Seiten-Aktionen.
    */
-  let rotatingPageId = null;
-  async function rotatePage(pageId) {
-    if (READ_ONLY || rotatingPageId != null) return;
-    if (pageHasDrawnContent(pageId)) {
-      alert('Seiten mit Annotationen, Bemassungen oder Textfeldern können nicht gedreht werden.');
+  let rotatingPages = false;
+  async function rotatePages(pageIds) {
+    if (READ_ONLY || rotatingPages) return;
+    const turnable = pageIds.filter(id => !pageHasDrawnContent(id));
+    if (!turnable.length) {
+      alert(pageIds.length === 1
+        ? 'Seiten mit Annotationen, Bemassungen oder Textfeldern können nicht gedreht werden.'
+        : 'Keine der ausgewählten Seiten lässt sich drehen – alle enthalten Annotationen, Bemassungen oder Textfelder.');
       return;
     }
-    rotatingPageId = pageId;
+    rotatingPages = true;
+    const turned = [];
     try {
-      if (!(await rotatePageInManifest(pageId))) return;
+      for (const pageId of turnable) {
+        if (!(await rotatePageInManifest(pageId))) continue;
+        const data = pageCanvasData[pageId];
+        if (data) {
+          // Eine Legende ohne Annotationen lohnt kein Umrechnen — sie läge sonst
+          // womöglich ausserhalb der gedrehten Seite
+          data.legend_position = null;
+          [data.image_width, data.image_height] = [data.image_height, data.image_width];
+        }
+        turned.push(pageId);
+      }
     } catch (e) {
+      // Schon gedrehte Seiten bleiben gedreht und werden unten übernommen
       console.error('Seite drehen fehlgeschlagen:', e);
-      alert('Die Seite konnte nicht gedreht werden.');
-      return;
+      alert(turned.length ? `Nur ${turned.length} von ${turnable.length} Seiten konnten gedreht werden.`
+                          : 'Die Seite konnte nicht gedreht werden.');
     } finally {
-      rotatingPageId = null;
+      rotatingPages = false;
     }
-    const data = pageCanvasData[pageId];
-    if (data) {
-      // Eine Legende ohne Annotationen lohnt kein Umrechnen — sie läge sonst
-      // womöglich ausserhalb der gedrehten Seite
-      data.legend_position = null;
-      [data.image_width, data.image_height] = [data.image_height, data.image_width];
-    }
+    if (!turned.length) return;
     setProjectDirty(true);
     rebuildSidebarPageList();
-    if (pageId === currentPageId) {
+    if (turned.includes(currentPageId)) {
       // Neu laden: navigateToPageNoAnalysis sichert den Canvas nur beim echten
       // Wechsel und überschreibt die eben getauschten Seiten-Einstellungen nicht
+      const openId = currentPageId;
       currentPageId = null;
-      navigateToPageNoAnalysis(pageId);
+      navigateToPageNoAnalysis(openId);
+    }
+    const skipped = pageIds.length - turnable.length;
+    if (skipped) {
+      alert(`${turned.length} ${turned.length === 1 ? 'Seite' : 'Seiten'} gedreht. ` +
+        `${skipped} ${skipped === 1 ? 'Seite enthält' : 'Seiten enthalten'} Annotationen, Bemassungen oder Textfelder und ${skipped === 1 ? 'wurde' : 'wurden'} nicht gedreht.`);
     }
   }
 
@@ -6101,6 +6196,7 @@ async function initApp() {
 
   // Wire sidebar page actions: Duplizieren/Löschen/Reihenfolge
   setOnPageAction(handlePageAction);
+  setOnPagesAction(handlePagesAction);
   setPageCountProvider(getPageAnnotationCount);
   setPageRotatableProvider(pageId => !READ_ONLY && !pageHasDrawnContent(pageId));
 

@@ -138,6 +138,86 @@
         .page-list-header .page-count-badge {
             color: #666;
         }
+        /* Mehrfachauswahl: "alle"-Checkbox in der Kopfzeile, eine pro Zeile auf dem
+           Vorschaubild (keine eigene Spalte — die Zeile ist schon voll). Die Zeilen-
+           Checkboxen erscheinen beim Überfahren und bleiben, solange etwas ausgewählt ist. */
+        .page-select-all,
+        .page-select {
+            margin: 0;
+            width: 13px;
+            height: 13px;
+            cursor: pointer;
+            accent-color: #444;
+        }
+        .page-select-all { margin-right: 2px; }
+        .page-thumb-wrap {
+            position: relative;
+            display: flex;
+            flex-shrink: 0;
+        }
+        .page-select {
+            position: absolute;
+            top: 3px;
+            left: 3px;
+            box-shadow: 0 0 0 2px rgba(255,255,255,0.85);
+            border-radius: 2px;
+        }
+        @media (hover: hover) {
+            .page-select { opacity: 0; transition: opacity 0.15s; }
+            .page-list-item:hover .page-select,
+            .page-list.has-selection .page-select,
+            .page-select:focus-visible { opacity: 1; }
+        }
+        .page-list-item.selected { background: #e9edf5; }
+        .page-list-item.selected:hover { background: #e1e7f1; }
+        .page-list-item.selected.active { background: #e1e7f1; }
+        .page-bulk-bar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 4px 6px;
+            padding: 5px 6px 5px 8px;
+            margin-bottom: 4px;
+            border-radius: 7px;
+            background: #f0f2f5;
+            font-size: 0.82em;
+            color: #333;
+        }
+        .page-bulk-bar[hidden] { display: none; }
+        /* Zeile 1: Anzahl + Aufheben, Zeile 2: Massstab links, Aktionen rechts */
+        .page-bulk-count { font-weight: 600; flex: 1; white-space: nowrap; }
+        .page-bulk-scale { display: flex; align-items: center; gap: 4px; flex: 1; }
+        .page-bulk-scale-label { color: #777; }
+        .page-bulk-break { flex-basis: 100%; height: 0; }
+        .page-bulk-scale select,
+        .page-bulk-scale input {
+            font: inherit;
+            font-size: 0.95em;
+            padding: 2px 3px;
+            border: 1px solid #ccc;
+            border-radius: 3px;
+            background: #fff;
+            color: #444;
+        }
+        .page-bulk-scale input { width: 58px; appearance: textfield; -moz-appearance: textfield; }
+        .page-bulk-scale input[hidden] { display: none; }
+        .page-bulk-actions { display: flex; align-items: center; gap: 1px; }
+        .page-bulk-btn {
+            background: none;
+            border: none;
+            cursor: pointer;
+            padding: 2px 5px;
+            color: #666;
+            font: inherit;
+            font-size: 0.95em;
+            line-height: 1.4;
+            border-radius: 3px;
+        }
+        .page-bulk-btn:hover:not(:disabled) { color: #222; background: #e2e5ea; }
+        .page-bulk-btn:disabled { color: #ccc; cursor: default; }
+        .page-bulk-btn[data-bulk="delete"]:hover:not(:disabled) { color: #e74c3c; background: #fff0f0; }
+        .page-bulk-clear { font-size: 1.2em; line-height: 1; padding: 0 5px 2px; }
+        .page-bulk-bar.busy { opacity: 0.6; pointer-events: none; }
         .page-list {
             list-style: none;
             padding: 0;
@@ -175,6 +255,24 @@
             margin: 0 -4px;
         }
         .page-sort-ghost { opacity: 0.35; background: #e8eefc; }
+        /* Mehrfachauswahl verschieben: die mitgetragenen Zeilen gedimmt, die
+           gezogene zeigt die Anzahl (upload-modal.js, setupPageSorting) */
+        .page-list-item.page-sort-carried { opacity: 0.35; }
+        .page-sort-badge { display: none; }
+        .page-sort-drag .page-sort-badge {
+            display: block;
+            position: absolute;
+            top: -7px;
+            right: -7px;
+            padding: 1px 7px;
+            border-radius: 9px;
+            background: #444;
+            color: #fff;
+            font-size: 0.78em;
+            font-weight: 600;
+            line-height: 1.5;
+            white-space: nowrap;
+        }
         .page-sort-drag {
             background: #fff;
             box-shadow: 0 4px 14px rgba(0,0,0,0.18);
@@ -894,8 +992,25 @@
             <!-- Page list (shown after upload) -->
             <div class="page-list-section" id="pageListSection" style="display:none">
                 <div class="page-list-header">
+                    <input type="checkbox" class="page-select-all" id="pageSelectAll" title="Alle Seiten auswählen">
                     Seiten
                     <span class="page-count-badge" id="pageCountBadge">0</span>
+                </div>
+                <!-- Aktionen für die ausgewählten Seiten (Mehrfachauswahl, upload-modal.js) -->
+                <div class="page-bulk-bar" id="pageBulkBar" hidden>
+                    <span class="page-bulk-count" id="pageBulkCount"></span>
+                    <button type="button" class="page-bulk-btn page-bulk-clear" data-bulk="clear" title="Auswahl aufheben (Esc)">×</button>
+                    <span class="page-bulk-break"></span>
+                    <span class="page-bulk-scale">
+                        <span class="page-bulk-scale-label">Massstab</span>
+                        <select id="pageBulkScale" title="Massstab für alle ausgewählten Seiten"></select>
+                        <input type="number" id="pageBulkScaleCustom" min="0.01" step="any" placeholder="1:…" hidden>
+                    </span>
+                    <span class="page-bulk-actions">
+                        <button type="button" class="page-bulk-btn" data-bulk="rotate">↻</button>
+                        <button type="button" class="page-bulk-btn" data-bulk="duplicate" title="Ausgewählte Seiten duplizieren">⧉</button>
+                        <button type="button" class="page-bulk-btn" data-bulk="delete">✕</button>
+                    </span>
                 </div>
                 <ul class="page-list" id="pageList">
                     <!-- Populated dynamically -->

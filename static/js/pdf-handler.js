@@ -352,6 +352,20 @@ export function movePageInManifest(id, direction) {
   return movePageToIndex(id, idx + direction);
 }
 
+/**
+ * Seiten in die Reihenfolge `ids` bringen (Mehrfachauswahl verschieben). Nur wenn
+ * `ids` genau die vorhandenen Seiten enthält. Returns true if the order changed.
+ */
+export function setPageOrder(ids) {
+  if (ids.length !== pageManifest.length) return false;
+  const byId = new Map(pageManifest.map(e => [e.id, e]));
+  const next = ids.map(id => byId.get(id));
+  if (next.some(e => !e) || new Set(ids).size !== ids.length) return false;
+  if (next.every((e, i) => e === pageManifest[i])) return false;
+  pageManifest.splice(0, pageManifest.length, ...next);
+  return true;
+}
+
 /** Move the entry with the given id to position newIdx (Drag & Drop in der Seitenliste). */
 export function movePageToIndex(id, newIdx) {
   const idx = pageManifest.findIndex(e => e.id === id);
