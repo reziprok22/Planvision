@@ -4,7 +4,7 @@
  */
 
 // Import Fabric.js
-import { Canvas, FabricImage as Image, Rect, Polygon, Polyline, FabricText as Text, Textbox, Shadow, util, Circle, Group, Line, ActiveSelection, InteractiveFabricObject } from 'fabric';
+import { Canvas, FabricImage as Image, Rect, Polygon, Polyline, FabricText as Text, Textbox, Shadow, util, Circle, Group, Line, ActiveSelection, InteractiveFabricObject, FabricObject } from 'fabric';
 
 // Import modules
 import {
@@ -18,9 +18,13 @@ import {
   applyLayerOrdering,
   closeLabelManager,
   textLabelContentFor,
-  textLabelBackground
+  textLabelStyleFor,
+  textLabelSize,
+  textLabelColors,
+  TEXT_LABEL_BASE
 } from './labels.js';
 import { getCachedMipmaps, requestMipmaps } from './mipmaps.js';
+import { summarizeByLabel, legendCells, legendLayout, legendStyle, LEGEND_TITLE, LEGEND_EMPTY } from './legend.js';
 import {
   resetPdfState,
   getPdfSessionId,
@@ -34,7 +38,6 @@ import {
   ensureServerSession,
   autoFontScale,
   getCsrfToken,
-  isLightColor,
   getPageManifest,
   setPageManifest,
   getPageEntry,
@@ -142,6 +145,25 @@ Object.assign(InteractiveFabricObject.ownDefaults, {
 // wieder einschalten.
 InteractiveFabricObject.ownDefaults.objectCaching = false;
 
+// ── Eigene Felder, die jedes toObject() mitnimmt ─────────────────────────────
+// Einzige Liste für Seiten-Speichern, Undo-Historie und Zwischenablage. Bis
+// 24.10.2026 hatte jede dieser Stellen ihre eigene Liste; Historie und
+// Zwischenablage liessen userCreated/score weg — nach einem Undo galt eine
+// handgezeichnete Box als KI-Treffer und verschwand bei der nächsten Erkennung.
+// Fabric nimmt nur Felder mit, die auf dem Objekt existieren.
+FabricObject.customProperties = [
+  'objectType',         // annotation / textLabel / textNote …
+  'annotationType',     // rectangle / polygon / line
+  'id',                 // stabile id, verknüpft das Text-Label
+  'displayIndex',       // angezeigte Nummer
+  'labelId',
+  'objectLabel',        // älterer Name für labelId
+  'userCreated',        // gezeichnet (true) oder KI-Treffer (false)
+  'score',              // KI-Konfidenz (0–1)
+  'labelText',          // "<nr>\n<wert>" — Tabelle, Legende, PDF-Export
+  'linkedAnnotationId', // Text-Label → Annotation
+];
+
 // Global app state
 let canvas = null;
 let hitTesting = null;   // Annotationen per Geometrie treffen, Hover + Durchklicken (hit-testing.js)
@@ -181,8 +203,7 @@ let drawingMode = false;
 let currentPoints = [];
 let selectedObjects = [];
 let currentRectangle = null;
-let currentPolygon = null;
-let currentLine = null;
+let currentPath = null;       // Polygon/Linie im Entstehen (PATH_TOOLS)
 let rectangleStartPoint = null;
 // Dimension ("Bemassung") helper tool — 3-click flow: start → end → parallel offset.
 // Not an annotation (own objectType 'dimension'): never in results table/summary/
@@ -605,7 +626,7 @@ function initCanvas() {
   historyFlash = null;
   snapping = installSnapping(canvas, {
     isEnabled: () => !READ_ONLY && (isSnapDrawTool() || isDraggingSnapTarget()),
-    exclude: () => [currentPolygon, currentLine, currentRectangle, editingPolygon],
+    exclude: () => [currentPath, currentRectangle, editingPolygon],
     alignPoints: alignRefPoints,
   });
   canvas.uniformScaling = false;        // free resize by default; Shift = proportional
@@ -830,8 +851,7 @@ function applyZoomView(zoom, scrollLeft, scrollTop) {
 
   // Refresh bounding-box cache of the active drawing object so Fabric
   // doesn't skip it as "off-screen" after the viewport transform changes.
-  if (currentPolygon) currentPolygon.setCoords();
-  if (currentLine) currentLine.setCoords();
+  if (currentPath) currentPath.setCoords();
   if (currentRectangle) currentRectangle.setCoords();
 }
 
@@ -1046,11 +1066,9 @@ function loadCanvasData(canvasData) {
           const text = annotation?.labelText != null ? textLabelContentFor(annotation) : tl.text;
           if (text == null) return;   // Beschriftung für dieses Label ausgeschaltet
           tl.set({
-            objectType: 'textLabel', selectable: false, evented: false,
-            fontSize: 14 * labelK, padding: 4 * labelK, text,
+            ...TEXT_LABEL_BASE, ...textLabelSize(labelK), text,
+            ...(annotation ? textLabelColors(annotation) : {}),
           });
-          const color = annotation && (annotation.stroke || annotation.fill);
-          if (color) tl.set({ backgroundColor: textLabelBackground(color), fill: getContrastTextColor(color) });
           canvas.add(tl);
           if (tl.linkedAnnotationId != null) linkedIds.add(tl.linkedAnnotationId);
         });
@@ -1594,52 +1612,12 @@ function removeTableRowHighlight(annotation) {
 }
 
 /**
- * Collect per-label summary data (count, area, color, unit) from canvas objects.
- * Shared by the results summary and the on-plan legend.
+ * Per-label summary (count, area, color, unit) of the open page, live measured.
+ * Shared by the results summary and the on-plan legend (see legend.js).
  */
 function collectSummaryData() {
   if (!canvas) return [];
-
-  // Pro Label UND Einheit eine Zeile: ein Label kann zugleich Flächen- und
-  // Linien-Werkzeug sein, m² und m dürfen nie in einer Summe landen.
-  const items = new Map();
-  const annotations = canvas.getObjects().filter(obj => obj.objectType === 'annotation');
-
-  annotations.forEach(annotation => {
-    const labelId  = annotation.labelId || annotation.objectLabel || 1;
-    const label    = getLabel(labelId);
-    const measured = measureAnnotation(annotation);
-    const unit     = measured?.unit || (annotation.type === 'polyline' ? 'm' : 'm²');
-    const key      = `${label.name}\u0000${unit}`;
-
-    if (!items.has(key)) {
-      items.set(key, {
-        key,
-        name:  label.name,
-        count: 0,
-        area:  0,
-        color: annotation.stroke || label.color || '#888',
-        unit,
-      });
-    }
-    const item = items.get(key);
-    item.count++;
-    if (measured) item.area += measured.value;
-  });
-
-  return sortSummaryItems([...items.values()]);
-}
-
-/** Zeilen desselben Labels zusammenhalten (Reihenfolge des ersten Auftretens), Fläche vor Länge. */
-function sortSummaryItems(items) {
-  const firstSeen = new Map();
-  items.forEach((it, i) => { if (!firstSeen.has(it.name)) firstSeen.set(it.name, i); });
-  return items
-    .map((it, i) => ({ it, i }))
-    .sort((a, b) => (firstSeen.get(a.it.name) - firstSeen.get(b.it.name))
-      || ((a.it.unit === 'm') - (b.it.unit === 'm'))
-      || (a.i - b.i))
-    .map(({ it }) => it);
+  return summarizeByLabel(canvas.getObjects(), a => measureAnnotation(a));
 }
 
 /**
@@ -1744,11 +1722,7 @@ function setTextLabelScale(value) {
   textLabelScale = clampTextLabelScale(value);
   updateTextLabelScaleUI();
   if (!canvas) return;
-  const k = getTextLabelFontScale();
-  canvas.getObjects().forEach(o => {
-    if (o.objectType === 'textLabel') o.set({ fontSize: 14 * k, padding: 4 * k });
-  });
-  refreshAllCanvasLabels();   // Linien-Labels: Abstand zum Startpunkt hängt an der Grösse
+  refreshAllCanvasLabels();   // setzt die Grösse, Linien-Labels auch den Abstand zum Startpunkt
 }
 
 function updateTextLabelScaleUI() {
@@ -1765,7 +1739,6 @@ function updateTextLabelScaleUI() {
 // (persisted per page as legend_position in the canvas data).
 
 // Base values for A4 — buildCanvasLegend() scales them by getAutoFontScale().
-const LEGEND_STYLE = { font: 14, titleFont: 15, rowH: 24, pad: 14, swatch: 14, gap: 8 };
 
 function getCanvasLegend() {
   return canvas ? canvas.getObjects().find(o => o.objectType === 'legend') : null;
@@ -1777,63 +1750,49 @@ function buildCanvasLegend(position) {
   if (old) canvas.remove(old);
 
   const items = collectSummaryData();
+  const cells = legendCells(items);
   const k = getAutoFontScale();
-  const S = Object.fromEntries(Object.entries(LEGEND_STYLE).map(([key, v]) => [key, v * k]));
-
+  const S = legendStyle(k);
   const textOpts = { fontSize: S.font, fill: '#222', fontFamily: 'Arial', selectable: false, evented: false };
-  const title = new Text('Legende', {
-    ...textOpts, fontSize: S.titleFont, fontWeight: 'bold',
-  });
-  // Table columns: swatch | name | count (right) | area (right)
-  const nameTexts  = items.map(it => new Text(it.name, { ...textOpts }));
-  const countTexts = items.map(it => new Text(String(it.count), { ...textOpts }));
-  const areaTexts  = items.map(it => new Text(`${it.area.toFixed(2)} ${it.unit}`, { ...textOpts }));
-  const emptyText = items.length ? null : new Text('Keine Objekte', {
-    ...textOpts, fill: '#888', fontStyle: 'italic',
-  });
+  const title = new Text(LEGEND_TITLE, { ...textOpts, fontSize: S.titleFont, fontWeight: 'bold' });
+  const nameTexts  = cells.map(c => new Text(c.name,  { ...textOpts }));
+  const countTexts = cells.map(c => new Text(c.count, { ...textOpts, originX: 'right' }));
+  const areaTexts  = cells.map(c => new Text(c.area,  { ...textOpts, originX: 'right' }));
+  const emptyText = items.length ? null : new Text(LEGEND_EMPTY, { ...textOpts, fill: '#888', fontStyle: 'italic' });
 
-  const colGap = 18 * k;
-  const nameW  = Math.max(emptyText?.width || 0, ...nameTexts.map(t => t.width), 0);
-  const countW = Math.max(...countTexts.map(t => t.width), 0);
-  const areaW  = Math.max(...areaTexts.map(t => t.width), 0);
-
-  const nameX      = S.pad + S.swatch + S.gap;
-  const countRight = nameX + nameW + (items.length ? colGap + countW : 0);
-  const areaRight  = countRight + (items.length ? colGap + areaW : 0);
-
-  const rowCount = Math.max(items.length, 1);
-  const boxW = Math.max(areaRight + S.pad, S.pad * 2 + title.width);
-  const boxH = S.pad * 2 + S.titleFont + 10 * k + rowCount * S.rowH;
+  const L = legendLayout({
+    title:  title.width,
+    empty:  emptyText?.width || 0,
+    names:  nameTexts.map(t => t.width),
+    counts: countTexts.map(t => t.width),
+    areas:  areaTexts.map(t => t.width),
+  }, k);
 
   const children = [
     new Rect({
-      left: 0, top: 0, width: boxW, height: boxH,
+      left: 0, top: 0, width: L.boxW, height: L.boxH,
       fill: 'rgba(255,255,255,0.92)', stroke: '#999', strokeWidth: k, rx: 6 * k, ry: 6 * k,
       selectable: false, evented: false,
     }),
   ];
-  title.set({ left: S.pad, top: S.pad });
+  title.set({ left: L.S.pad, top: L.S.pad });
   children.push(title);
 
-  const rowsTop = S.pad + S.titleFont + 10 * k;
   if (emptyText) {
-    emptyText.set({ left: nameX, top: rowsTop });
+    emptyText.set({ left: L.nameX, top: L.rowsTop });
     children.push(emptyText);
   }
   items.forEach((it, i) => {
-    const rowY = rowsTop + i * S.rowH;
     children.push(new Rect({
-      left: S.pad, top: rowY + (S.font - S.swatch) / 2 + 2 * k,
-      width: S.swatch, height: S.swatch,
+      left: L.S.pad, top: L.swatchY(i),
+      width: L.S.swatch, height: L.S.swatch,
       fill: it.color, stroke: '#666', strokeWidth: 0.5 * k,
       selectable: false, evented: false,
     }));
-    nameTexts[i].set({ left: nameX, top: rowY });
-    children.push(nameTexts[i]);
-    countTexts[i].set({ left: countRight, top: rowY, originX: 'right' });
-    children.push(countTexts[i]);
-    areaTexts[i].set({ left: areaRight, top: rowY, originX: 'right' });
-    children.push(areaTexts[i]);
+    nameTexts[i].set({ left: L.nameX, top: L.rowY(i) });
+    countTexts[i].set({ left: L.countRight, top: L.rowY(i) });
+    areaTexts[i].set({ left: L.areaRight, top: L.rowY(i) });
+    children.push(nameTexts[i], countTexts[i], areaTexts[i]);
   });
 
   const legend = new Group(children, {
@@ -1947,6 +1906,10 @@ async function addClonedAnnotations(serialized, { offset = 0, interactive = true
     // Remove stale id/index so createSingleTextLabel assigns fresh ones
     delete obj.id;
     obj.displayIndex = undefined;
+    // Eine Kopie hat der Nutzer gesetzt — auch die eines KI-Treffers gilt als
+    // gezeichnet (eine neue Erkennung und „Objekte entfernen“ lassen sie stehen)
+    obj.userCreated = true;
+    delete obj.score;
     canvas.add(obj);
     obj.setCoords();
     createSingleTextLabel(obj, { batch: true });
@@ -2078,9 +2041,9 @@ function keepPastedOnPage(objs) {
  * Serialise annotation objects with their ABSOLUTE canvas coordinates (see
  * absoluteLeftTop). Used by the clipboard and the undo history.
  */
-function serializeAnnotationsAbsolute(objs, extraProps = []) {
+function serializeAnnotationsAbsolute(objs) {
   return objs.map(o => ({
-    ...o.toObject(['objectType', 'annotationType', 'labelId', 'objectLabel', ...extraProps]),
+    ...o.toObject(),   // eigene Felder: FabricObject.customProperties
     ...absoluteLeftTop(o),
   }));
 }
@@ -2101,7 +2064,7 @@ function dimDataAbsolute(g) {
 
 function serializeTextNotesAbsolute(notes) {
   return notes.map(t => ({
-    ...t.toObject(['objectType', 'userCreated']),
+    ...t.toObject(),
     ...absoluteLeftTop(t),
     objectType: 'textNote',
   }));
@@ -2136,11 +2099,8 @@ function finalizeDragDuplicate() {
 // Undo / Redo helpers
 
 function serializeAnnotations() {
-  if (!canvas) return '[]';
-  return JSON.stringify(
-    serializeAnnotationsAbsolute(
-      canvas.getObjects().filter(o => o.objectType === 'annotation'), ['id', 'displayIndex'])
-  );
+  if (!canvas) return [];
+  return serializeAnnotationsAbsolute(canvas.getObjects().filter(o => o.objectType === 'annotation'));
 }
 
 function initHistory() {
@@ -2156,7 +2116,7 @@ function initHistory() {
 function saveHistorySnapshot(seed = false) {
   if (isHistoryAction || isPageSwitching || !canvas) return;
   const state = JSON.stringify({
-    annotations: JSON.parse(serializeAnnotations()),
+    annotations: serializeAnnotations(),
     dimensions: serializeDimensions(),
     textNotes: serializeTextNotes(),
   });
@@ -2184,7 +2144,7 @@ function annotationKeysById() {
   const map = new Map();
   for (const o of canvas.getObjects()) {
     if (o.objectType !== 'annotation' || o.id == null) continue;
-    const d = o.toObject(['labelId']);
+    const d = o.toObject();
     const abs = absoluteLeftTop(o);
     const key = JSON.stringify([d.type, abs.left, abs.top, d.width, d.height, d.scaleX, d.scaleY,
       d.angle, d.flipX, d.flipY, d.points, d.labelId], round);
@@ -2294,7 +2254,7 @@ async function redoHistory() {
 }
 
 function isDrawingPoints() {
-  return (currentTool === 'polygon' || currentTool === 'line') && drawingMode && currentPoints.length > 0;
+  return isPathTool() && drawingMode && currentPoints.length > 0;
 }
 
 /**
@@ -2604,10 +2564,8 @@ function setupCanvasEvents() {
       isProcessingClick = true;
       startDrawingRectangle(pointer);
       setTimeout(() => { isProcessingClick = false; }, 50);
-    } else if (currentTool === 'polygon') {
-      addPolygonPoint(pointer, options.e);
-    } else if (currentTool === 'line') {
-      addLinePoint(pointer, options.e);
+    } else if (isPathTool()) {
+      addPathPoint(pointer, options.e);
     } else if (currentTool === 'dimension') {
       dimHandleClick(pointer, options.e);
     } else if (currentTool === 'text') {
@@ -2637,29 +2595,18 @@ function setupCanvasEvents() {
         const h = Math.abs(pointer.y - rectangleStartPoint.y) * f;
         showDrawDistance(`${w.toFixed(2)} × ${h.toFixed(2)} m`, options.e);
       }
-    } else if (currentTool === 'polygon' && currentPolygon) {
+    } else if (isPathTool() && currentPath) {
       const closing = isDrawCloseTarget(pointer);
       setDrawCloseArmed(closing);
       if (closing) {
-        // Vorschau rastet am Startpunkt ein; Tooltip zeigt die Fläche, die entsteht
-        updatePolygonPreview(currentPoints[0]);
-        const area = calculatePolygonAreaFromCanvas({ points: currentPoints });
-        showDrawDistance(`Schliessen · ${area.toFixed(2)} m²`, options.e);
+        // Vorschau rastet am Startpunkt ein; Tooltip zeigt, was beim Schliessen entsteht
+        updatePathPreview(currentPoints[0]);
+        const text = currentTool === 'polygon'
+          ? `Schliessen · ${calculatePolygonAreaFromCanvas({ points: currentPoints }).toFixed(2)} m²`
+          : `Schliessen · Umfang ${calculatePolylineLength([...currentPoints, currentPoints[0]]).toFixed(2)} m`;
+        showDrawDistance(text, options.e);
       } else if (currentPoints.length > 0) {
-        updatePolygonPreview(pointer, options.e.shiftKey);
-        const last = currentPoints[currentPoints.length - 1];
-        const end = options.e.shiftKey ? snapToAngle(last, pointer) : pointer;
-        showDrawDistance(dimMeasurementText(Math.hypot(end.x - last.x, end.y - last.y)), options.e);
-      }
-    } else if (currentTool === 'line' && currentLine) {
-      const closing = isDrawCloseTarget(pointer);
-      setDrawCloseArmed(closing);
-      if (closing) {
-        updateLinePreview(currentPoints[0]);
-        const perimeter = calculatePolylineLength([...currentPoints, currentPoints[0]]);
-        showDrawDistance(`Schliessen · Umfang ${perimeter.toFixed(2)} m`, options.e);
-      } else if (currentPoints.length > 0) {
-        updateLinePreview(pointer, options.e.shiftKey);
+        updatePathPreview(pointer, options.e.shiftKey);
         const last = currentPoints[currentPoints.length - 1];
         const end = options.e.shiftKey ? snapToAngle(last, pointer) : pointer;
         showDrawDistance(dimMeasurementText(Math.hypot(end.x - last.x, end.y - last.y)), options.e);
@@ -2796,10 +2743,8 @@ function setupCanvasEvents() {
       }
     }
 
-    if (currentTool === 'polygon' && currentPoints.length >= 3) {
-      finishPolygonDrawing();
-    } else if (currentTool === 'line' && currentPoints.length >= 2) {
-      finishLineDrawing();
+    if (isPathTool() && currentPoints.length >= PATH_TOOLS[currentTool].minPoints) {
+      finishPathDrawing();
     }
   });
   
@@ -3216,12 +3161,9 @@ function cleanupCurrentTool() {
   if (currentTool === 'rectangle' && currentRectangle) {
     canvas.remove(currentRectangle);
     currentRectangle = null;
-  } else if (currentTool === 'polygon' && currentPolygon) {
-    canvas.remove(currentPolygon);
-    currentPolygon = null;
-  } else if (currentTool === 'line' && currentLine) {
-    canvas.remove(currentLine);
-    currentLine = null;
+  } else if (isPathTool() && currentPath) {
+    canvas.remove(currentPath);
+    currentPath = null;
   } else if (currentTool === 'dimension') {
     resetDimDrawing();
   } else if (currentTool === 'text') {
@@ -3240,8 +3182,7 @@ function resetAllDrawingStates() {
   setDrawingMode(false);
   currentRectangle = null;
   currentPoints = [];
-  currentPolygon = null;
-  currentLine = null;
+  currentPath = null;
   rectangleStartPoint = null;
   isProcessingClick = false;
   // Dimension helper drawing state (preview cleared separately in resetDimDrawing)
@@ -3507,9 +3448,6 @@ function updateDeleteButtonState() {
   if (btn) btn.disabled = !(selectedObjects && selectedObjects.length > 0);
 }
 
-function getContrastTextColor(hex) {
-  return isLightColor(hex) ? '#222222' : 'white';
-}
 
 /**
  * Calculate optimal position for text label based on annotation's REAL Fabric.js coordinates
@@ -3607,7 +3545,6 @@ function applyLabelToAnnotation(obj, newLabelId) {
 window.updateResultsTable = updateResultsTable;
 window.updateSummary = updateSummary;
 window.createSingleTextLabel = createSingleTextLabel;
-window.getContrastTextColor = getContrastTextColor;
 
 /**
  * Snaps point `to` to the nearest angle multiple of `stepDeg` from point `from`.
@@ -3656,7 +3593,7 @@ function isDraggingSnapTarget() {
  * beim Griff-Ziehen die übrigen Ecken derselben Form bzw. der andere Endpunkt.
  */
 function alignRefPoints() {
-  if ((currentTool === 'polygon' || currentTool === 'line') && drawingMode) return currentPoints;
+  if (isPathTool() && drawingMode) return currentPoints;
   if (currentTool === 'dimension' && dimPhase === 1 && dimP1) return [dimP1];
   const h = canvas?._currentTransform?.target;
   if (h?.objectType === 'vertexHandle' && editingPolygon) {
@@ -3702,7 +3639,7 @@ let drawCloseArmedChangedAt = 0;
 let drawClosedAt = 0;              // Klicks direkt danach (2. Klick eines Doppelklicks) ignorieren
 
 function isDrawClosable() {
-  return (currentTool === 'polygon' || currentTool === 'line') && drawingMode && currentPoints.length >= 3;
+  return isPathTool() && drawingMode && currentPoints.length >= 3;
 }
 
 function isDrawCloseTarget(pointer) {
@@ -3753,15 +3690,29 @@ function drawCloseRing({ ctx }) {
 }
 
 /**
- * Polygon Drawing Functions
+ * Polygon und Linie zeichnen — derselbe Ablauf: Punkte per Klick, Vorschau zum
+ * Cursor, Abschluss per Doppelklick oder Klick auf den Startpunkt. Unterschiede
+ * stehen in PATH_TOOLS. Bis 24.10.2026 war das zweimal fast gleich ausgeschrieben
+ * (und die fertige Linie bekam dabei kein userCreated).
  */
-function addPolygonPoint(pointer, e) {  
+const PATH_TOOLS = {
+  polygon: { Shape: Polygon,  minPoints: 3 },
+  line:    { Shape: Polyline, minPoints: 2 },
+};
+
+function isPathTool(tool = currentTool) {
+  return tool === 'polygon' || tool === 'line';
+}
+
+function addPathPoint(pointer, e) {
   if (!canvas || isProcessingClick) return;
   if (performance.now() - drawClosedAt < 400) return;
 
   if (isDrawCloseTarget(pointer)) {
     drawClosedAt = performance.now();
-    finishPolygonDrawing({ fromDblClick: false });
+    // Geschlossene Linie (Umfang) = letzter Punkt als exakte Kopie des ersten (isClosedLine)
+    if (currentTool === 'line') currentPoints.push({ ...currentPoints[0] });
+    finishPathDrawing({ fromDblClick: false });
     return;
   }
 
@@ -3772,131 +3723,99 @@ function addPolygonPoint(pointer, e) {
     ? snapToAngle(currentPoints[currentPoints.length - 1], pointer)
     : pointer;
 
-  // Add point to current polygon
   currentPoints.push(pt);
   drawRedoPoints = [];
-  
-  if (currentPoints.length === 1) {
-    // First point - start polygon
-    startPolygonDrawing();
-  } else {
-    // Update polygon with new point
-    updatePolygonFromPoints();
-  }
-  
+
+  if (currentPoints.length === 1) startPathDrawing();
+  else setPathPoints(currentPoints, true);
+
   updateUndoRedoButtonState();   // erst jetzt ist drawingMode gesetzt
   setTimeout(() => { isProcessingClick = false; }, 50);
 }
 
-function startPolygonDrawing() {
+function startPathDrawing() {
   if (!canvas || currentPoints.length === 0) return;
-  
   setDrawingMode(true);
 
-  // Get current selected label and its color
-  const selectedLabelId = getCurrentSelectedLabel();
-  const label = resolveAnnotationLabel(selectedLabelId);
+  const annotationType = currentTool;
+  const label = resolveAnnotationLabel(getCurrentSelectedLabel(), annotationType === 'line');
 
-  // Create initial polygon with first point duplicated to make it visible
-  const firstPoint = currentPoints[0];
-  const points = [
-    { x: firstPoint.x, y: firstPoint.y },
-    { x: firstPoint.x + 1, y: firstPoint.y + 1 } // Slightly offset to make it visible
-  ];
-  
-  currentPolygon = new Polygon(points, {
-    ...labelStyleFor(label, 'polygon'),
-    objectType: 'annotation',
-    annotationType: 'polygon',
-    selectable: false,
-    evented: false,
-    hasControls: false,
-    hasBorders: false,
-    objectCaching: false
-  });
-  
-  canvas.add(currentPolygon);
+  // Second point slightly offset so the shape is visible from the first click
+  const first = currentPoints[0];
+  currentPath = new PATH_TOOLS[annotationType].Shape(
+    [{ x: first.x, y: first.y }, { x: first.x + 1, y: first.y + 1 }], {
+      ...labelStyleFor(label, annotationType),
+      objectType: 'annotation',
+      annotationType,
+      selectable: false,
+      evented: false,
+      hasControls: false,
+      hasBorders: false,
+    });
+
+  canvas.add(currentPath);
   canvas.renderAll();
 }
 
-function updatePolygonFromPoints() {
-  if (!currentPolygon || currentPoints.length < 2) return;
-
-  const fabricPoints = currentPoints.map(p => ({ x: p.x, y: p.y }));
-  currentPolygon.set({ points: fabricPoints, hasBorders: true, hasControls: true });
-  currentPolygon.setBoundingBox(true);
-  currentPolygon.setCoords();
-  canvas.renderAll();
+/** Punkte der Zeichen-Vorschau setzen (sync = sofort rendern, sonst beim nächsten Frame). */
+function setPathPoints(points, sync = false) {
+  if (!currentPath || points.length < 2) return;
+  currentPath.set({ points: points.map(p => ({ x: p.x, y: p.y })) });
+  currentPath.setBoundingBox(true);
+  currentPath.setCoords();
+  if (sync) canvas.renderAll(); else canvas.requestRenderAll();
 }
 
-function updatePolygonPreview(pointer, shiftKey = false) {
-  if (!currentPolygon || currentPoints.length === 0) return;
-
-  const previewEnd = (shiftKey && currentPoints.length > 0)
-    ? snapToAngle(currentPoints[currentPoints.length - 1], pointer)
-    : pointer;
-
-  const fabricPoints = [...currentPoints, previewEnd].map(p => ({ x: p.x, y: p.y }));
-  currentPolygon.set({ points: fabricPoints });
-  currentPolygon.setBoundingBox(true);
-  currentPolygon.setCoords();
-  canvas.requestRenderAll();
+function updatePathPreview(pointer, shiftKey = false) {
+  if (!currentPath || currentPoints.length === 0) return;
+  const end = shiftKey ? snapToAngle(currentPoints[currentPoints.length - 1], pointer) : pointer;
+  setPathPoints([...currentPoints, end]);
 }
 
-function finishPolygonDrawing({ fromDblClick = true } = {}) {
+function finishPathDrawing({ fromDblClick = true } = {}) {
   // The dblclick always fires AFTER two mouse:down events, so the second click
   // of the double-click has already added an unwanted extra point — remove it.
   // (Schliessen per Klick auf den Startpunkt fügt keinen Punkt hinzu.)
   if (fromDblClick) currentPoints.pop();
 
-  if (!currentPolygon || currentPoints.length < 3) {
-    console.warn('Need at least 3 points to create polygon');
-    if (currentPolygon) {
-      canvas.remove(currentPolygon);
-    }
-    resetPolygonDrawing();
+  const annotationType = currentPath?.annotationType;
+  // Remove the temporary preview shape; the final one is built from the clean points
+  if (currentPath) canvas.remove(currentPath);
+  if (!annotationType || currentPoints.length < PATH_TOOLS[annotationType].minPoints) {
+    resetPathDrawing();
     return;
   }
-  
-  // Remove the temporary polygon (with wrong coordinates)
-  canvas.remove(currentPolygon);
-  
-  // Get selected label
+
   const selectedLabelId = getCurrentSelectedLabel();
-  const label = resolveAnnotationLabel(selectedLabelId);
-
-  // SIMPLE APPROACH: Use original points, prevent Fabric.js offset
-  const fabricPoints = currentPoints.map(p => ({ x: p.x, y: p.y }));
-
-  // Create polygon with original points
-  const finalPolygon = new Polygon(fabricPoints, {
-    ...labelStyleFor(label, 'polygon'),
+  const label = resolveAnnotationLabel(selectedLabelId, annotationType === 'line');
+  const shape = new PATH_TOOLS[annotationType].Shape(currentPoints.map(p => ({ x: p.x, y: p.y })), {
+    ...labelStyleFor(label, annotationType),
     objectType: 'annotation',
-    annotationType: 'polygon',
+    annotationType,
     userCreated: true,
     selectable: true,
     evented: true,
     labelId: selectedLabelId,
     objectLabel: selectedLabelId,
     hasControls: true,
-    hasBorders: true
+    hasBorders: true,
   });
 
-  canvas.add(finalPolygon);
+  canvas.add(shape);
   canvas.renderAll();
-  
+
   // Create text label with delay to ensure annotation is fully stabilized
   setTimeout(() => {
-    createSingleTextLabel(finalPolygon);
+    createSingleTextLabel(shape);
     saveHistorySnapshot();
   }, 10);
 
-  resetPolygonDrawing();
+  resetPathDrawing();
 }
 
-function resetPolygonDrawing() {
+function resetPathDrawing() {
   setDrawingMode(false);
-  currentPolygon = null;
+  currentPath = null;
   currentPoints = [];
   drawCloseArmed = false;
   hideDrawDistance();
@@ -4166,7 +4085,6 @@ function stepVertexEdit(redo) {
 
 /** Ctrl+Z / Ctrl+Shift+Z beim laufenden Polygon-/Linien-Zeichnen: letzten Punkt weg/zurück. */
 function stepDrawPoint(redo) {
-  const isPolygon = currentTool === 'polygon';
   if (redo) {
     if (!drawRedoPoints.length) return;
     currentPoints.push(drawRedoPoints.pop());
@@ -4181,7 +4099,7 @@ function stepDrawPoint(redo) {
     drawRedoPoints.push(currentPoints.pop());
   }
   const pointer = lastDrawPointer || currentPoints[currentPoints.length - 1];
-  if (isPolygon) updatePolygonPreview(pointer); else updateLinePreview(pointer);
+  updatePathPreview(pointer);
 }
 
 // Insert a new vertex at the midpoint handle position
@@ -4221,158 +4139,6 @@ function deleteVertex(pointIndex) {
   editingPolygon.setBoundingBox(false);
   _applyBoundingBoxShift(editingPolygon, frame);
   refreshVertexHandles();
-}
-
-/**
- * Line Drawing Functions - Multi-segment perimeter tool
- */
-function addLinePoint(pointer, e) {
-  if (!canvas || isProcessingClick) return;
-  if (performance.now() - drawClosedAt < 400) return;
-
-  if (isDrawCloseTarget(pointer)) {
-    drawClosedAt = performance.now();
-    currentPoints.push({ ...currentPoints[0] });
-    finishLineDrawing({ fromDblClick: false });
-    return;
-  }
-
-  isProcessingClick = true;
-
-  // Shift held → snap to nearest 22.5° angle from last point
-  const pt = (e?.shiftKey && currentPoints.length > 0)
-    ? snapToAngle(currentPoints[currentPoints.length - 1], pointer)
-    : pointer;
-
-  // Add point to current line sequence
-  currentPoints.push(pt);
-  drawRedoPoints = [];
-  
-  if (currentPoints.length === 1) {
-    // First point - start line sequence
-    startLineDrawing();
-    setDrawingMode(true); // Enable mouse move for preview
-  } else {
-    // Additional point - extend the line sequence
-    updateLineFromPoints();
-  }
-  
-  updateUndoRedoButtonState();   // erst jetzt ist drawingMode gesetzt
-  setTimeout(() => { isProcessingClick = false; }, 50);
-}
-
-function startLineDrawing() {
-  if (!canvas || currentPoints.length === 0) return;
-    
-  // Get current selected label and its color
-  const selectedLabelId = getCurrentSelectedLabel();
-  const label = resolveAnnotationLabel(selectedLabelId, true);
-
-  // Create initial polyline with first point duplicated to make it visible
-  const firstPoint = currentPoints[0];
-  const points = [
-    { x: firstPoint.x, y: firstPoint.y },
-    { x: firstPoint.x + 1, y: firstPoint.y + 1 } // Slightly offset to make it visible
-  ];
-
-  currentLine = new Polyline(points, {
-    ...labelStyleFor(label, 'line'),
-    objectType: 'annotation',
-    annotationType: 'line',
-    userCreated: true,
-    selectable: currentTool === 'select',
-    evented: currentTool === 'select',
-    objectCaching: false,
-    absolutePositioned: true, // Wichtig, dass Objekt anhand der canvas-Koordinaten positioniert wird
-    clipPath: null, // null = keine Einschränkung bei der Grösse des Polygons. 
-    width: canvas.width,
-    height: canvas.height
-  });
-  
-  canvas.add(currentLine);
-  canvas.renderAll();
-}
-
-function updateLineFromPoints() {
-  if (!currentLine || currentPoints.length < 2) return;
-
-  const fabricPoints = currentPoints.map(p => ({ x: p.x, y: p.y }));
-  currentLine.set({ points: fabricPoints });
-  currentLine.setBoundingBox(true);
-  currentLine.setCoords();
-  canvas.renderAll();
-}
-
-function updateLinePreview(pointer, shiftKey = false) {
-  if (!currentLine || currentPoints.length === 0) return;
-
-  const previewEnd = (shiftKey && currentPoints.length > 0)
-    ? snapToAngle(currentPoints[currentPoints.length - 1], pointer)
-    : pointer;
-
-  const fabricPoints = [...currentPoints, previewEnd].map(p => ({ x: p.x, y: p.y }));
-  currentLine.set({ points: fabricPoints });
-  currentLine.setBoundingBox(true);
-  currentLine.setCoords();
-  canvas.requestRenderAll();
-}
-
-function finishLineDrawing({ fromDblClick = true } = {}) {
-  // Same as finishPolygonDrawing: dblclick fires after two mouse:down events,
-  // so the second click always adds an unwanted extra point — remove it.
-  if (fromDblClick) currentPoints.pop();
-
-  if (!currentLine || currentPoints.length < 2) {
-    console.warn('Need at least 2 points to create line sequence');
-    if (currentLine) {
-      canvas.remove(currentLine);
-    }
-    resetLineDrawing();
-    return;
-  }
-  
-  // Remove the temporary line (with wrong coordinates)
-  canvas.remove(currentLine);
-    
-  // Get selected label
-  const selectedLabelId = getCurrentSelectedLabel();
-  const label = resolveAnnotationLabel(selectedLabelId, true);
-
-  // SIMPLE APPROACH: Use original points, prevent Fabric.js offset
-  const fabricPoints = currentPoints.map(p => ({ x: p.x, y: p.y }));
-
-  // Create polyline with original points
-  const finalLine = new Polyline(fabricPoints, {
-    ...labelStyleFor(label, 'line'),
-    objectType: 'annotation',
-    annotationType: 'line',
-    selectable: true,
-    evented: true,
-    labelId: selectedLabelId,
-    objectLabel: selectedLabelId,
-    hasControls: true,
-    hasBorders: true,
-    objectCaching: false   // endpoint dots (drawn in _render) must not clip at the bbox
-  });
-
-  canvas.add(finalLine);
-  canvas.renderAll();
-  
-  // Create text label with delay to ensure annotation is fully stabilized
-  setTimeout(() => {
-    createSingleTextLabel(finalLine);
-    saveHistorySnapshot();
-  }, 10);
-
-  resetLineDrawing();
-}
-
-function resetLineDrawing() {
-  setDrawingMode(false);
-  currentLine = null;
-  currentPoints = [];
-  drawCloseArmed = false;
-  hideDrawDistance();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4857,9 +4623,6 @@ function createSingleTextLabel(annotation, { batch = false } = {}) {
     annotation.displayIndex = nextIndex;
   }
   
-  // Get annotation color
-  const labelColor = annotation.stroke || annotation.fill || '#000000';
-
   // Store label text (number + area/length) on annotation so PDF export can access it
   const labelText = buildLabelText(annotation);
   annotation.set('labelText', labelText);
@@ -4868,8 +4631,8 @@ function createSingleTextLabel(annotation, { batch = false } = {}) {
   // ausgeschaltet) → kein Text-Objekt erzeugen (labelText oben bleibt gesetzt,
   // daher funktionieren Tabelle und PDF-Export weiter). Tabellen-/Summary-
   // Updates im Nicht-Batch-Fall trotzdem ausführen.
-  const shownText = textLabelContentFor(annotation);
-  if (!SHOW_TEXT_LABELS || shownText == null) {
+  const style = textLabelStyleFor(annotation, getTextLabelFontScale());
+  if (!SHOW_TEXT_LABELS || !style) {
     if (!batch) {
       applyLayerOrdering();   // keep new annotations behind dimensions/text notes
       canvas.renderAll();
@@ -4882,23 +4645,13 @@ function createSingleTextLabel(annotation, { batch = false } = {}) {
   // Calculate position
   const labelPosition = calculateLabelPosition(annotation);
 
-  // Create text label with number and area/length (no inverse scaling)
-  const k = getTextLabelFontScale();
-  const textLabel = new Text(shownText, {
+  // Grösse in Bild-px (A4-Basis × Seitengrösse × Regler) — Zoom macht der Canvas
+  const { text, ...look } = style;
+  const textLabel = new Text(text, {
+    ...TEXT_LABEL_BASE,
+    ...look,
     left: labelPosition.x,
     top: labelPosition.y,
-    fontSize: 14 * k, // A4-Basis, skaliert mit Seitengrösse und Regler — Zoom macht der Canvas
-    fontFamily: 'Arial', // sonst fällt Fabric auf Times New Roman (Serif) zurück
-    fill: getContrastTextColor(labelColor),
-    backgroundColor: textLabelBackground(labelColor),
-    padding: 4 * k,
-    textAlign: 'center',
-    fontWeight: 'bold',
-    originX: 'center',
-    originY: 'center',
-    selectable: false,
-    evented: false,
-    objectType: 'textLabel',
     linkedAnnotationId: linkId,
     visible: !labelsHiddenForEdit(),   // z.B. Undo während des Eckpunkt-Modus
   });
@@ -4931,8 +4684,8 @@ function updateLinkedTextLabelPosition(annotation) {
   annotation.set('labelText', labelText);
 
   // Inhalt hängt am Label der Annotation (Label-Manager, Typwechsel)
-  const shownText = textLabelContentFor(annotation);
-  if (shownText == null || !SHOW_TEXT_LABELS) {
+  const style = textLabelStyleFor(annotation, getTextLabelFontScale());
+  if (!style || !SHOW_TEXT_LABELS) {
     if (textLabel) canvas.remove(textLabel);
     return;
   }
@@ -4945,17 +4698,8 @@ function updateLinkedTextLabelPosition(annotation) {
   // Recalculate position after object modification
   const newPosition = calculateLabelPosition(annotation);
 
-  // Sync text label color with annotation color
-  const annotationColor = annotation.stroke || annotation.fill || '#000000';
-
-  // Update position, text content, and color
-  textLabel.set({
-    left: newPosition.x,
-    top: newPosition.y,
-    text: shownText,
-    backgroundColor: textLabelBackground(annotationColor),
-    fill: getContrastTextColor(annotationColor)
-  });
+  // Position, Inhalt, Farbe und Grösse folgen der Annotation
+  textLabel.set({ ...style, left: newPosition.x, top: newPosition.y });
 }
 
 /**
@@ -5092,21 +4836,9 @@ function collectCurrentCanvasData(pageId = currentPageId) {
   // Get all annotations from canvas (exclude background image and text labels)
   const annotations = canvas.getObjects().filter(obj => obj.objectType === 'annotation');
 
-  // Convert canvas objects to serializable format with all custom properties
+  // Eigene Felder (id, labelId, userCreated …) über FabricObject.customProperties
   const canvasAnnotations = annotations.map(annotation => {
-    const customProperties = [
-      'id',               // Stable ID used to link text labels
-      'displayIndex',     // Our stable index system
-      'labelId',          // Label assignment
-      'objectLabel',      // Alternative label field
-      'userCreated',      // User vs AI created flag
-      'linkedAnnotationId',
-      'annotationType',   // Type: rectangle, polygon, line
-      'score',            // AI confidence score (0–1)
-      'labelText',        // Text label content (number + area) for PDF export
-    ];
-
-    const fabricObject = annotation.toObject(customProperties);
+    const fabricObject = annotation.toObject();
     fabricObject.objectType = 'annotation';
     fabricObject.saved_at = new Date().toISOString();
 
@@ -5117,7 +4849,7 @@ function collectCurrentCanvasData(pageId = currentPageId) {
   const textLabelObjects = canvas.getObjects().filter(obj => obj.objectType === 'textLabel');
   // visible:true erzwingen — Labels können gerade für Zoom/Bearbeitung ausgeblendet sein.
   const canvasTextLabels = textLabelObjects.map(tl => ({
-    ...tl.toObject(['objectType', 'linkedAnnotationId', 'text', 'backgroundColor', 'fill']),
+    ...tl.toObject(),
     visible: true,
   }));
 
@@ -6098,7 +5830,7 @@ async function initApp() {
         if (editingDimension) { exitDimensionEditMode(); break; }
         // First Escape cancels in-progress drawing; otherwise it clears the
         // current selection; failing that it falls back to the select tool.
-        if ((currentTool === 'polygon' || currentTool === 'line' || currentTool === 'dimension' || currentTool === 'text') && drawingMode) {
+        if ((isPathTool() || currentTool === 'dimension' || currentTool === 'text') && drawingMode) {
           cleanupCurrentTool();
           resetAllDrawingStates();
           canvas?.renderAll();

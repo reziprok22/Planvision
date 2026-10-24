@@ -4,6 +4,7 @@
  */
 
 import Sortable from 'sortablejs';
+import { isLightColor } from './pdf-handler.js';
 
 // DOM references
 let labelManagerModal;
@@ -726,16 +727,12 @@ function updateCanvasLabels() {
         // Text-Labels der nicht geöffneten Seiten mitziehen: Sie liegen mit ihrer
         // alten Farbe in canvas_text_labels und würden beim Seitenwechsel (und im
         // PDF-Export) sonst unverändert wiederhergestellt.
-        const colorById = new Map(pageData.canvas_annotations
+        const annotationById = new Map(pageData.canvas_annotations
           .filter(a => a.id != null && a.stroke)
-          .map(a => [a.id, a.stroke]));
+          .map(a => [a.id, a]));
         (pageData.canvas_text_labels || []).forEach(tl => {
-          const color = colorById.get(tl.linkedAnnotationId);
-          if (!color) return;
-          tl.backgroundColor = textLabelBackground(color);
-          if (typeof window.getContrastTextColor === 'function') {
-            tl.fill = window.getContrastTextColor(color);
-          }
+          const annotation = annotationById.get(tl.linkedAnnotationId);
+          if (annotation) Object.assign(tl, textLabelColors(annotation));
         });
       }
     }
@@ -785,8 +782,6 @@ function initializeCanvasTextLabels(canvas) {
     if (obj.objectType === 'annotation' && obj.id != null) annotationsById.set(obj.id, obj);
   });
 
-  const contrast = typeof window.getContrastTextColor === 'function'
-    ? window.getContrastTextColor : null;
   const linkedIds = new Set();
   const orphans = [];
   objects.forEach(tl => {
@@ -796,8 +791,7 @@ function initializeCanvasTextLabels(canvas) {
     const text = annotation ? textLabelContentFor(annotation) : null;
     if (text == null) { orphans.push(tl); return; }
     linkedIds.add(tl.linkedAnnotationId);
-    const color = annotation.stroke || annotation.fill || '#000000';
-    tl.set({ text, backgroundColor: textLabelBackground(color), ...(contrast ? { fill: contrast(color) } : {}) });
+    tl.set({ text, ...textLabelColors(annotation) });
   });
 
   const prevRenderOnAddRemove = canvas.renderOnAddRemove;
@@ -882,6 +876,51 @@ export function textLabelBackground(color) {
 /** Anzeige-Text für eine Annotation (Fabric-Objekt oder serialisiert). */
 export function textLabelContentFor(annotation, label = getLabelById(annotation?.labelId || annotation?.objectLabel)) {
   return textLabelContent(annotation?.labelText, textLabelModeFor(label));
+}
+
+/**
+ * Einzige Quelle für das Aussehen der Text-Labels auf dem Canvas — Erzeugen,
+ * Nachführen, Laden, Grössenregler und Label-Manager benutzen sie (bis 24.10.2026
+ * an sechs Stellen von Hand nachgebaut). Neue Darstellungs-Eigenschaften nur hier.
+ *
+ * TEXT_LABEL_BASE = was nie wechselt, textLabelSize = Grösse (A4-Basis × Faktor
+ * aus Seitengrösse und Regler), textLabelColors = Farben, die der verknüpften
+ * Annotation folgen. Der PDF-Export rechnet in eigenen Einheiten, nimmt die
+ * Farben aber ebenso von der Annotation.
+ */
+export const TEXT_LABEL_BASE = {
+  objectType: 'textLabel',
+  fontFamily: 'Arial',   // sonst fällt Fabric auf Times New Roman (Serif) zurück
+  fontWeight: 'bold',
+  textAlign: 'center',
+  originX: 'center',
+  originY: 'center',
+  selectable: false,
+  evented: false,
+};
+
+export function textLabelSize(fontScale) {
+  return { fontSize: 14 * fontScale, padding: 4 * fontScale };
+}
+
+export function textLabelColors(annotation) {
+  const color = annotation?.stroke || annotation?.fill || '#000000';
+  return { backgroundColor: textLabelBackground(color), fill: contrastTextColor(color) };
+}
+
+/** Lesbare Schriftfarbe auf einer Label-Farbe (gleiche Helligkeitsgrenze wie der PDF-Export). */
+export function contrastTextColor(hex) {
+  return isLightColor(hex) ? '#222222' : 'white';
+}
+
+/**
+ * Inhalt + Farben + Grösse eines Text-Labels für diese Annotation (ohne Position);
+ * null = Beschriftung für ihr Label ausgeschaltet.
+ */
+export function textLabelStyleFor(annotation, fontScale) {
+  const text = textLabelContentFor(annotation);
+  if (text == null) return null;
+  return { text, ...textLabelColors(annotation), ...textLabelSize(fontScale) };
 }
 
 export function labelStyleFor(label, annotationType) {

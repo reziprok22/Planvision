@@ -9,6 +9,7 @@
 import { PDFDocument, rgb, degrees, StandardFonts } from 'pdf-lib';
 import { autoFontScale, isLightColor, sanitizeFileBase } from './pdf-handler.js';
 import { textLabelContentFor, TEXT_LABEL_BG_ALPHA } from './labels.js';
+import { summarizeByLabel, measurementFromLabelText, legendCells, legendLayout, legendStyle, LEGEND_TITLE } from './legend.js';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -78,7 +79,7 @@ function parseFill(fill, fallbackHex) {
     return { color: hexToRgb(fallbackHex), opacity: 0x20 / 255 };
 }
 
-// Mirrors getContrastTextColor() on the canvas (shared luminance via isLightColor)
+// Mirrors contrastTextColor() in labels.js (shared luminance via isLightColor)
 function contrastColor(hex) {
     return isLightColor(hex) ? rgb(0.13, 0.13, 0.13) : rgb(1, 1, 1);
 }
@@ -502,74 +503,25 @@ function drawTextNotesOnPage(page, notes, T, sx, sy, font) {
 }
 
 /**
- * Draw the on-plan legend at its saved canvas position.
- * Mirrors the Fabric legend in main.js: title + one row per used label with
- * swatch, name, count and summed area (parsed from the annotations' labelText).
+ * Draw the on-plan legend at its saved canvas position. Rows and layout come
+ * from legend.js like the Fabric legend in main.js; the values are parsed from
+ * the annotations' labelText (same measurement as on the canvas).
  */
-function drawLegendOnPdfPage(page, T, sx, sy, legendPos, annotations, labelMap, font, fontB, k = 1) {
-    // Collect rows per label AND unit from the serialized annotations — a label
-    // can be both an area and a line tool, m² and m must never be summed
-    const itemMap = new Map();
-    for (const ann of annotations) {
-        if (ann.objectType !== 'annotation') continue;
-        const labelId = ann.labelId ?? ann.objectLabel ?? 0;
-        const label   = labelMap[labelId];
-        const name    = label?.name || `Label ${labelId}`;
-        // labelText = "<nr>\n<value> m²|m" — same measurement shown on the canvas
-        const measurement = typeof ann.labelText === 'string' ? ann.labelText.split('\n')[1] : null;
-        const unitMatch   = measurement?.match(/\s(m²|m)\s*$/);
-        const unit = unitMatch ? unitMatch[1]
-                   : (ann.annotationType === 'line' || ann.type === 'polyline') ? 'm' : 'm²';
-        const key  = `${name}\u0000${unit}`;
-        if (!itemMap.has(key)) {
-            itemMap.set(key, {
-                name,
-                color: label?.color || ann.stroke || '#888888',
-                count: 0,
-                area:  0,
-                unit,
-                order: itemMap.size,
-            });
-        }
-        const item = itemMap.get(key);
-        item.count++;
-        if (measurement) item.area += parseFloat(measurement) || 0;
-    }
-    // Same order as the canvas legend: rows of one label together, area before length
-    const firstSeen = new Map();
-    for (const it of itemMap.values()) if (!firstSeen.has(it.name)) firstSeen.set(it.name, it.order);
-    const items = [...itemMap.values()].sort((a, b) =>
-        (firstSeen.get(a.name) - firstSeen.get(b.name))
-        || ((a.unit === 'm') - (b.unit === 'm'))
-        || (a.order - b.order));
+function drawLegendOnPdfPage(page, T, sx, sy, legendPos, annotations, font, fontB, k = 1) {
+    const items = summarizeByLabel(annotations, a => measurementFromLabelText(a.labelText));
     if (!items.length) return;
+    const cells = legendCells(items);
 
-    // Layout in display space, scaled like the canvas legend (LEGEND_STYLE in
-    // main.js) incl. the same per-page auto font scale
+    // Display space, scaled like the canvas legend incl. the per-page auto font scale
     const s = Math.min(sx, sy) * k;
-    const fontSize  = 14 * s;
-    const titleSize = 15 * s;
-    const rowH      = 24 * s;
-    const pad       = 14 * s;
-    const swatch    = 14 * s;
-    const gap       = 8  * s;
-
-    // Table columns: swatch | name | count (right-aligned) | area (right-aligned)
-    const nameStrings  = items.map(it => it.name);
-    const countStrings = items.map(it => String(it.count));
-    const areaStrings  = items.map(it => `${it.area.toFixed(2)} ${it.unit}`);
-
-    const colGap = 18 * s;
-    const nameW  = Math.max(...nameStrings.map(t => font.widthOfTextAtSize(t, fontSize)));
-    const countW = Math.max(...countStrings.map(t => font.widthOfTextAtSize(t, fontSize)));
-    const areaW  = Math.max(...areaStrings.map(t => font.widthOfTextAtSize(t, fontSize)));
-
-    const nameX      = pad + swatch + gap;
-    const countRight = nameX + nameW + colGap + countW;
-    const areaRight  = countRight + colGap + areaW;
-
-    const boxW = Math.max(areaRight + pad, pad * 2 + fontB.widthOfTextAtSize('Legende', titleSize));
-    const boxH = pad * 2 + titleSize + 10 * s + items.length * rowH;
+    const { font: fontSize, titleFont: titleSize } = legendStyle(s);
+    const L = legendLayout({
+        title:  fontB.widthOfTextAtSize(LEGEND_TITLE, titleSize),
+        names:  cells.map(c => font.widthOfTextAtSize(c.name,  fontSize)),
+        counts: cells.map(c => font.widthOfTextAtSize(c.count, fontSize)),
+        areas:  cells.map(c => font.widthOfTextAtSize(c.area,  fontSize)),
+    }, s);
+    const { pad, swatch } = L.S;
 
     // Display-space top-left anchor of the legend box
     const x0 = legendPos.left * sx;
@@ -591,27 +543,26 @@ function drawLegendOnPdfPage(page, T, sx, sy, legendPos, annotations, labelMap, 
     };
 
     // Background
-    rectAt(0, 0, boxW, boxH, {
+    rectAt(0, 0, L.boxW, L.boxH, {
         color: rgb(1, 1, 1), opacity: 0.92,
         borderColor: rgb(0.6, 0.6, 0.6), borderWidth: Math.max(0.5, s),
     });
 
     // Title
-    textAt(pad, pad + titleSize, 'Legende', fontB, titleSize, rgb(0.13, 0.13, 0.13));
+    textAt(pad, pad + titleSize, LEGEND_TITLE, fontB, titleSize, rgb(0.13, 0.13, 0.13));
 
-    // Rows
+    // Rows: swatch | name | count (right-aligned) | area (right-aligned)
     const textColor = rgb(0.13, 0.13, 0.13);
-    const rowsTop = pad + titleSize + 10 * s;
     items.forEach((it, i) => {
-        const rowY = rowsTop + i * rowH;
-        const baseline = rowY + fontSize;
-        rectAt(pad, rowY + (fontSize - swatch) / 2 + 2 * s, swatch, swatch, {
+        const baseline = L.rowY(i) + fontSize;
+        const c = cells[i];
+        rectAt(pad, L.swatchY(i), swatch, swatch, {
             color: hexToRgb(it.color),
             borderColor: rgb(0.4, 0.4, 0.4), borderWidth: Math.max(0.3, 0.5 * s),
         });
-        textAt(nameX, baseline, nameStrings[i], font, fontSize, textColor);
-        textAt(countRight - font.widthOfTextAtSize(countStrings[i], fontSize), baseline, countStrings[i], font, fontSize, textColor);
-        textAt(areaRight - font.widthOfTextAtSize(areaStrings[i], fontSize), baseline, areaStrings[i], font, fontSize, textColor);
+        textAt(L.nameX, baseline, c.name, font, fontSize, textColor);
+        textAt(L.countRight - font.widthOfTextAtSize(c.count, fontSize), baseline, c.count, font, fontSize, textColor);
+        textAt(L.areaRight - font.widthOfTextAtSize(c.area, fontSize), baseline, c.area, font, fontSize, textColor);
     });
 }
 
@@ -732,7 +683,7 @@ export async function exportAnnotatedPdfClient({ sourcePdfBlobs, pageImageUrls, 
 
         // On-plan legend (placed by the user on the canvas)
         if (canvasData?.legend_position) {
-            drawLegendOnPdfPage(page, T, sx, sy, canvasData.legend_position, annotations, labelMap, labelFont, labelFontB, k);
+            drawLegendOnPdfPage(page, T, sx, sy, canvasData.legend_position, annotations, labelFont, labelFontB, k);
         }
     }
 
