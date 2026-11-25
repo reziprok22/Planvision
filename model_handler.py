@@ -14,7 +14,7 @@ from utils import calculate_scale_factor
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# Kachel-Modell aus ml/train.py — nur lokal (ohne GPU_SERVICE_URL) benutzt.
+# Kachel-Modell aus ml/train.py — nur lokal (ohne GPU_SERVICE_URL/GPU_HOME_URL) benutzt.
 # Modelle sind gitignored, die Datei also von Hand dorthin kopieren.
 MODEL_PATH = os.path.join(BASE_DIR, 'fasterrcnn_model', 'v3_tiled.pth')
 
@@ -48,6 +48,24 @@ _gpu_skip_until = 0.0
 GPU_WARMUP_INTERVAL = 25 * 60
 _gpu_warm_until = 0.0
 
+# Eigener PC als erste Wahl (gpu_service/ als Container, über Tailscale erreichbar,
+# README Abschnitt 9): kein Kaltstart, keine Mindestlaufzeit. Läuft er nicht (aus,
+# Standby, Training), übernimmt Verda. Ob er läuft, klärt ein GET /health mit kurzem
+# Timeout — ein ausgeschalteter PC antwortet gar nicht, ohne Timeout hinge jede
+# Erkennung. Danach bleibt das Ergebnis eine Weile stehen: erreichbar 60 s, nicht
+# erreichbar 5 min (der PC ist meist aus, so kostet das nur alle 5 min pro Worker
+# einmal die 3 s). Predict-Timeout 90 s: eine sehr grosse Seite (11 575 × 6623 px)
+# braucht auf der RTX 2070 ~15 s; plus Verda-Kaltstart (180 s) bleibt das unter
+# gunicorns 300 s.
+GPU_HOME_URL = os.environ.get('GPU_HOME_URL', '').rstrip('/')
+GPU_HOME_KEY = os.environ.get('GPU_HOME_KEY', '')
+GPU_HOME_TIMEOUT = float(os.environ.get('GPU_HOME_TIMEOUT', 90))
+GPU_HOME_CHECK_TIMEOUT = 3
+GPU_HOME_OK_FOR = 60
+GPU_HOME_COOLDOWN = 5 * 60
+_home_ok_until = 0.0
+_home_skip_until = 0.0
+
 # Lokaler TiledDetector, erst beim ersten Gebrauch geladen
 _local_detector = None
 
@@ -57,7 +75,7 @@ class DetectionUnavailable(Exception):
 
 
 def uses_local_model():
-    return not GPU_SERVICE_URL
+    return not (GPU_SERVICE_URL or GPU_HOME_URL)
 
 
 def load_local_model():
@@ -82,31 +100,103 @@ def _predict_local(image_bytes, threshold):
     return boxes, scores
 
 
+def _get_health(url, key, timeout):
+    req = urllib.request.Request(f'{url}/health', headers={'Authorization': f'Bearer {key}'})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        r.read()
+
+
+def _post_predict(url, key, timeout, image_bytes, threshold):
+    """POST /predict an einen GPU-Dienst → (boxes, scores, Antwort); wirft bei jedem Fehler."""
+    query = urllib.parse.urlencode({'score_thr': threshold})
+    req = urllib.request.Request(
+        f'{url}/predict?{query}',
+        data=image_bytes,
+        headers={'Content-Type': 'application/octet-stream',
+                 'Authorization': f'Bearer {key}'},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.load(r)
+    return data['boxes'], data['scores'], data
+
+
+def _error_detail(e):
+    return e.read()[:300] if isinstance(e, urllib.error.HTTPError) else ''
+
+
+def _home_reachable():
+    """Läuft der Dienst auf dem eigenen PC? Ergebnis wird zwischengespeichert (s. oben)."""
+    global _home_ok_until, _home_skip_until
+    now = time.time()
+    if not GPU_HOME_URL or now < _home_skip_until:
+        return False
+    if now < _home_ok_until:
+        return True
+    try:
+        _get_health(GPU_HOME_URL, GPU_HOME_KEY, GPU_HOME_CHECK_TIMEOUT)
+    except Exception as e:
+        _home_skip_until = time.time() + GPU_HOME_COOLDOWN
+        logger.info('Eigener PC nicht erreichbar (%d s Pause): %r', GPU_HOME_COOLDOWN, e)
+        return False
+    _home_ok_until = time.time() + GPU_HOME_OK_FOR
+    return True
+
+
 def _ping_gpu_service():
-    req = urllib.request.Request(f'{GPU_SERVICE_URL}/health',
-                                 headers={'Authorization': f'Bearer {GPU_SERVICE_KEY}'})
     t0 = time.time()
     try:
-        with urllib.request.urlopen(req, timeout=GPU_SERVICE_TIMEOUT) as r:
-            r.read()
+        _get_health(GPU_SERVICE_URL, GPU_SERVICE_KEY, GPU_SERVICE_TIMEOUT)
         logger.info('GPU-Dienst vorgewärmt in %.1f s', time.time() - t0)
     except Exception as e:
         # Nur ein Hinweis: scheitert der Dienst wirklich, meldet das die Erkennung selbst
         logger.warning('GPU-Dienst vorwärmen fehlgeschlagen nach %.1f s: %r', time.time() - t0, e)
 
 
+def _warm_up_worker():
+    global _gpu_warm_until
+    if _home_reachable():
+        # Der PC rechnet — Verda nicht wecken (kostet mindestens 30 min GPU), und den
+        # nächsten Weckruf nicht drosseln, falls der PC danach ausgeht
+        _gpu_warm_until = 0.0
+        return
+    if GPU_SERVICE_URL:
+        _ping_gpu_service()
+
+
 def warm_up():
     """
     Weckt den GPU-Dienst im Hintergrund. True, wenn ein Weckruf losgeschickt wurde;
-    False lokal (ohne GPU_SERVICE_URL) oder wenn der Dienst ohnehin noch warm ist.
+    False lokal (ohne GPU-Dienst), wenn der eigene PC gerade läuft oder Verda ohnehin
+    noch warm ist.
     """
     global _gpu_warm_until
-    if uses_local_model() or time.time() < _gpu_warm_until:
+    if uses_local_model() or time.time() < _home_ok_until or time.time() < _gpu_warm_until:
         return False
     _gpu_warm_until = time.time() + GPU_WARMUP_INTERVAL
     # Daemon-Thread: der Request soll nicht den Kaltstart lang einen Worker blockieren
-    threading.Thread(target=_ping_gpu_service, daemon=True).start()
+    threading.Thread(target=_warm_up_worker, daemon=True).start()
     return True
+
+
+def _predict_home(image_bytes, threshold):
+    """Erkennung auf dem eigenen PC; None, wenn er nicht läuft oder scheitert (→ Verda)."""
+    global _home_ok_until, _home_skip_until
+    if not _home_reachable():
+        return None
+    t0 = time.time()
+    try:
+        boxes, scores, data = _post_predict(GPU_HOME_URL, GPU_HOME_KEY, GPU_HOME_TIMEOUT,
+                                            image_bytes, threshold)
+    except Exception as e:
+        _home_ok_until = 0.0
+        _home_skip_until = time.time() + GPU_HOME_COOLDOWN
+        logger.warning('Eigener PC fehlgeschlagen nach %.1f s (%d s Pause): %r %s',
+                       time.time() - t0, GPU_HOME_COOLDOWN, e, _error_detail(e))
+        return None
+    _home_ok_until = time.time() + GPU_HOME_OK_FOR
+    logger.info('Eigener PC: %d Boxen in %.1f s (Inferenz %s s)',
+                len(boxes), time.time() - t0, data.get('seconds'))
+    return boxes, scores
 
 
 def _predict_gpu_service(image_bytes, threshold):
@@ -116,25 +206,18 @@ def _predict_gpu_service(image_bytes, threshold):
     einem Fehler gerade pausiert.
     """
     global _gpu_skip_until, _gpu_warm_until
+    if not GPU_SERVICE_URL:
+        raise DetectionUnavailable('Eigener PC nicht erreichbar, kein GPU-Dienst konfiguriert')
     if time.time() < _gpu_skip_until:
         raise DetectionUnavailable('GPU-Dienst pausiert nach einem Fehler')
-    query = urllib.parse.urlencode({'score_thr': threshold})
-    req = urllib.request.Request(
-        f'{GPU_SERVICE_URL}/predict?{query}',
-        data=image_bytes,
-        headers={'Content-Type': 'application/octet-stream',
-                 'Authorization': f'Bearer {GPU_SERVICE_KEY}'},
-    )
     t0 = time.time()
     try:
-        with urllib.request.urlopen(req, timeout=GPU_SERVICE_TIMEOUT) as r:
-            data = json.load(r)
-        boxes, scores = data['boxes'], data['scores']
+        boxes, scores, data = _post_predict(GPU_SERVICE_URL, GPU_SERVICE_KEY, GPU_SERVICE_TIMEOUT,
+                                            image_bytes, threshold)
     except Exception as e:  # HTTP-Fehler, Timeout, Netz, kaputtes JSON
         _gpu_skip_until = time.time() + GPU_SERVICE_COOLDOWN
-        detail = e.read()[:300] if isinstance(e, urllib.error.HTTPError) else ''
         logger.warning('GPU-Dienst fehlgeschlagen nach %.1f s (%d s Pause): %r %s',
-                       time.time() - t0, GPU_SERVICE_COOLDOWN, e, detail)
+                       time.time() - t0, GPU_SERVICE_COOLDOWN, e, _error_detail(e))
         raise DetectionUnavailable(str(e)) from e
     _gpu_warm_until = time.time() + GPU_WARMUP_INTERVAL  # Dienst läuft jetzt sicher
     logger.info('GPU-Dienst: %d Boxen in %.1f s (Inferenz %s s)',
@@ -162,7 +245,8 @@ def predict_image(image_bytes, format_size=(210, 297), dpi=300, plan_scale=100, 
     if uses_local_model():
         boxes, scores = _predict_local(image_bytes, threshold)
     else:
-        boxes, scores = _predict_gpu_service(image_bytes, threshold)
+        boxes, scores = _predict_home(image_bytes, threshold) or \
+            _predict_gpu_service(image_bytes, threshold)
 
     # Das Kachel-Modell kennt nur Fenster → Label 1; das Frontend setzt ohnehin
     # das gewählte "Erkennen als"-Label. Boxen sind bereits zusammengeführt (merge_tiles).

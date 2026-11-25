@@ -30,6 +30,22 @@ RUN /venv/bin/pip uninstall -y triton \
 # unchecked-hash = ohne Abgleich mit dem Zeitstempel der .py, die Dateien ändern sich im Image nie
 RUN /venv/bin/python -m compileall -q -j0 --invalidation-mode unchecked-hash /venv/lib/python3.12/site-packages
 
+# Grosse Bibliotheken in eigene Verzeichnisse auslagern, damit sie unten je ein eigener Layer
+# werden: Verda zieht jeden Layer als einen einzigen Datenstrom (~31 MB/s), parallel nur über
+# mehrere Layer. In v3 steckte das ganze venv (6.2 GB) in einem Layer → Pull 1:31–1:44 min.
+# Empfehlung Verda-Support: Layer à ~300–800 MB. /parts/<name>/ spiegelt den Pfad ab /.
+RUN set -e; SP=venv/lib/python3.12/site-packages; \
+    part() { name=$1; shift; for p in "$@"; do \
+        mkdir -p "/parts/$name/$(dirname "$SP/$p")"; mv "/$SP/$p" "/parts/$name/$SP/$p"; done; }; \
+    part cublas      nvidia/cublas; \
+    part cudnn       nvidia/cudnn; \
+    part cusparselt  nvidia/cusparselt; \
+    part nccl        nvidia/nccl; \
+    part cusparse    nvidia/cusparse nvidia/cufft; \
+    part nvidia-rest nvidia; \
+    part torch-cuda  torch/lib/libtorch_cuda.so; \
+    part torch-lib   torch/lib
+
 # --- Stufe 2: Laufzeit
 FROM python:3.12-slim
 
@@ -37,6 +53,15 @@ ENV PYTHONUNBUFFERED=1 \
     PATH=/venv/bin:$PATH \
     MODEL_PATH=/app/model.pth
 
+# Ändern nur mit der torch-Version → zuerst; der Rest (fastapi & Co.) ändert öfter
+COPY --from=build /parts/cublas/ /
+COPY --from=build /parts/cudnn/ /
+COPY --from=build /parts/cusparselt/ /
+COPY --from=build /parts/nccl/ /
+COPY --from=build /parts/cusparse/ /
+COPY --from=build /parts/nvidia-rest/ /
+COPY --from=build /parts/torch-cuda/ /
+COPY --from=build /parts/torch-lib/ /
 COPY --from=build /venv /venv
 WORKDIR /app
 

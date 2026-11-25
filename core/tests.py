@@ -904,7 +904,8 @@ class GpuServiceTests(TestCase):
         self.mh = model_handler
         patcher = mock.patch.multiple(model_handler, GPU_SERVICE_URL='https://gpu.example/x',
                                       GPU_SERVICE_KEY='k', _gpu_skip_until=0.0,
-                                      _gpu_warm_until=0.0)
+                                      _gpu_warm_until=0.0, GPU_HOME_URL='',
+                                      _home_ok_until=0.0, _home_skip_until=0.0)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -1024,3 +1025,88 @@ class GpuServiceTests(TestCase):
             resp = self.client.post('/gpu/warmup')
         self.assertEqual(resp.json(), {'warming': True})
         warm.assert_called_once()
+
+
+class GpuHomeTests(TestCase):
+    """model_handler: eigener PC zuerst, Verda als Rückfall."""
+
+    HOME = 'http://pc.tail:8000'
+    VERDA = 'https://gpu.example/x'
+
+    def setUp(self):
+        import model_handler
+        self.mh = model_handler
+        patcher = mock.patch.multiple(model_handler, GPU_SERVICE_URL=self.VERDA,
+                                      GPU_SERVICE_KEY='k', GPU_HOME_URL=self.HOME,
+                                      GPU_HOME_KEY='hk', _gpu_skip_until=0.0,
+                                      _gpu_warm_until=0.0, _home_ok_until=0.0,
+                                      _home_skip_until=0.0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.calls = []
+
+    def _urlopen(self, home_up=True, home_predict_ok=True):
+        """Gefälschtes urlopen: antwortet je nach URL wie PC bzw. Verda."""
+        def fake(req, timeout):
+            url = req.full_url
+            self.calls.append((url, req.get_header('Authorization'), timeout))
+            if url.startswith(self.HOME) and (not home_up or
+                                              ('/predict' in url and not home_predict_ok)):
+                raise TimeoutError
+            resp = mock.MagicMock()
+            box = [[1, 1, 2, 2]] if url.startswith(self.HOME) else [[5, 5, 9, 9]]
+            resp.__enter__.return_value = StringIO(json.dumps({'boxes': box, 'scores': [0.9]}))
+            return resp
+        return mock.patch('urllib.request.urlopen', side_effect=fake)
+
+    def _urls(self):
+        return [c[0] for c in self.calls]
+
+    def test_home_pc_is_used_first(self):
+        with self._urlopen():
+            boxes, *_ = self.mh.predict_image(b'jpeg')
+            self.mh.predict_image(b'jpeg')
+        self.assertEqual(boxes.tolist(), [[1, 1, 2, 2]])
+        # Health nur einmal (Ergebnis zwischengespeichert), Verda nie
+        self.assertEqual(self._urls(), [f'{self.HOME}/health', f'{self.HOME}/predict?score_thr=0.5',
+                                        f'{self.HOME}/predict?score_thr=0.5'])
+        self.assertEqual(self.calls[0][1], 'Bearer hk')
+        self.assertEqual(self.calls[0][2], self.mh.GPU_HOME_CHECK_TIMEOUT)
+
+    def test_switched_off_pc_falls_back_to_verda_and_is_skipped(self):
+        with self._urlopen(home_up=False):
+            boxes, *_ = self.mh.predict_image(b'jpeg')
+            self.mh.predict_image(b'jpeg')
+        self.assertEqual(boxes.tolist(), [[5, 5, 9, 9]])
+        # zweite Erkennung fragt den PC während der Pause gar nicht mehr
+        self.assertEqual(self._urls(), [f'{self.HOME}/health', f'{self.VERDA}/predict?score_thr=0.5',
+                                        f'{self.VERDA}/predict?score_thr=0.5'])
+        self.assertEqual(self.calls[1][1], 'Bearer k')
+
+    def test_failing_pc_predict_falls_back_to_verda(self):
+        with self._urlopen(home_predict_ok=False):
+            boxes, *_ = self.mh.predict_image(b'jpeg')
+        self.assertEqual(boxes.tolist(), [[5, 5, 9, 9]])
+        self.assertFalse(self.mh._home_reachable())  # pausiert
+
+    def test_without_verda_unreachable_pc_reports_unavailable(self):
+        with mock.patch.object(self.mh, 'GPU_SERVICE_URL', ''), self._urlopen(home_up=False):
+            with self.assertRaises(self.mh.DetectionUnavailable):
+                self.mh.predict_image(b'jpeg')
+
+    def _sync_threads(self):
+        return mock.patch('threading.Thread',
+                          side_effect=lambda target, daemon: mock.Mock(start=target))
+
+    def test_warm_up_does_not_wake_verda_while_pc_runs(self):
+        with self._urlopen(), self._sync_threads():
+            self.assertTrue(self.mh.warm_up())
+            self.assertFalse(self.mh.warm_up())  # PC gerade bestätigt
+        self.assertEqual(self._urls(), [f'{self.HOME}/health'])
+        self.assertEqual(self.mh._gpu_warm_until, 0.0)  # geht der PC aus, darf Verda geweckt werden
+
+    def test_warm_up_wakes_verda_when_pc_is_off(self):
+        with self._urlopen(home_up=False), self._sync_threads():
+            self.assertTrue(self.mh.warm_up())
+            self.assertFalse(self.mh.warm_up())  # Verda gedrosselt
+        self.assertEqual(self._urls(), [f'{self.HOME}/health', f'{self.VERDA}/health'])

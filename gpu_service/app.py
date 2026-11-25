@@ -7,9 +7,11 @@ Endpoints:
   POST /predict  → Rumpf = Seitenbild als JPEG/PNG (roh, Content-Type egal),
                    Antwort = Boxen in Pixeln des Bildes
 
-Die Authentifizierung macht Verda vor dem Container (Bearer-Inference-Key) — der
-Dienst selbst prüft nichts.
+Bei Verda prüft Verda den Bearer-Inference-Key vor dem Container. Läuft der Dienst
+woanders (eigener PC, siehe README Abschnitt 9), prüft er ihn selbst: mit gesetzter
+Umgebungsvariable SERVICE_KEY verlangen beide Endpoints `Authorization: Bearer <SERVICE_KEY>`.
 """
+import hmac
 import os
 import threading
 import time
@@ -17,12 +19,14 @@ from contextlib import asynccontextmanager
 
 import torch
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from tiled_inference import TiledDetector
 
 MODEL_PATH = os.environ.get('MODEL_PATH', '/app/model.pth')
 MAX_BYTES = 60 * 1024 * 1024    # A0 @150 DPI als JPEG liegt bei wenigen MB
+SERVICE_KEY = os.environ.get('SERVICE_KEY', '')
 
 detector = None
 # Eine GPU, ein Modell: parallele Anfragen würden sich nur um den Speicher streiten
@@ -39,6 +43,14 @@ async def lifespan(app):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+@app.middleware('http')
+async def check_key(request: Request, call_next):
+    if SERVICE_KEY and not hmac.compare_digest(
+            request.headers.get('authorization', ''), f'Bearer {SERVICE_KEY}'):
+        return JSONResponse({'detail': 'Nicht autorisiert'}, status_code=401)
+    return await call_next(request)
 
 
 @app.get('/health')
