@@ -7,7 +7,7 @@ import { initSidebarFromProject, getUploadedBaseName, setProjectName, startNewPr
 import { saveProjectAsZip, buildProjectZipBlob, buildProjectManifest, loadProjectFromZip } from './project-zip.js';
 import { exportAnnotatedPdfClient, exportReportPdfClient } from './pdf-export-client.js';
 import {
-  getCsrfToken, warmUpDetection, getPdfSessionId, setPdfSessionId,
+  getCsrfToken, getPdfSessionId, setPdfSessionId,
   getAllPdfPages, getPageManifest, setPageManifest, getPageSettings, setPageSettings,
   getAllSourcePdfBlobs, setAllSourcePdfBlobs,
 } from './pdf-handler.js';
@@ -445,7 +445,6 @@ async function handleLoad(file) {
 
     const analyzeBtn = document.getElementById('analyzeCurrentPageBtn');
     if (analyzeBtn) analyzeBtn.disabled = false;
-    warmUpDetection();  // GPU startet schon, während der Nutzer sich im Plan orientiert
 
     // Sync all sidebar scale dropdowns with loaded settings
     if (window.syncAllPageScalesInSidebar) window.syncAllPageScalesInSidebar();

@@ -9,12 +9,13 @@ export function getCsrfToken() {
 }
 
 // GPU-Dienst vorwärmen (POST /gpu/warmup → model_handler.warm_up): ein Kaltstart
-// dauert bis ~1:40 min. Aufgerufen, sobald ein Plan im Editor ist (Upload, Projekt
-// öffnen) und beim Öffnen des Erkennen-Modals — so läuft der Start schon, bevor
-// der Nutzer auf „Erkennen“ klickt. Der Server drosselt selbst (pro Worker alle
-// 25 min); hier nur, damit nicht jede Aktion eine Anfrage schickt. Nicht im
-// Read-Only (darf nicht erkennen) und nicht in der Demo (erkennt nie, oft anonym).
-const WARMUP_INTERVAL_MS = 20 * 60 * 1000;
+// dauert ~15–30 s. Aufgerufen nur beim Öffnen des Erkennen-Modals — so läuft der
+// Start schon, bevor der Nutzer auf „Erkennen“ klickt. Bis 27.11.2026 auch bei
+// Upload/Projekt-Öffnen; seit Modal (2 min Leerlauf statt 30 min bei Verda) lief
+// der so geweckte Container meist ungenutzt wieder aus. Der Server drosselt selbst
+// (pro Worker alle 90 s); hier nur, damit nicht jedes Öffnen eine Anfrage schickt.
+// Nicht im Read-Only (darf nicht erkennen) und nicht in der Demo (erkennt nie).
+const WARMUP_INTERVAL_MS = 60 * 1000;
 let lastWarmup = 0;
 export function warmUpDetection() {
   if (window.PLANLI_READ_ONLY) return;

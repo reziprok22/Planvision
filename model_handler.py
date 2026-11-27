@@ -39,13 +39,14 @@ GPU_SERVICE_TIMEOUT = float(os.environ.get('GPU_SERVICE_TIMEOUT', 180))
 # gehalten, weil es keinen Rückfall gibt: so lange sieht jeder nur den Hinweis.
 GPU_SERVICE_COOLDOWN = 60
 _gpu_skip_until = 0.0
-# Vorwärmen: ein GET /health weckt den Dienst (Verda skaliert von 0 auf 1), damit
-# der Kaltstart (bis ~1:40 min ohne Image-Cache) schon läuft, während der Nutzer
-# noch Massstab setzt und sich orientiert — statt erst beim Klick auf „Erkennen“.
-# Jedes Wecken kostet mindestens den Scale-down-Delay (30 min) GPU-Laufzeit; danach
-# hält jede Anfrage den Dienst ohnehin warm. Deshalb pro Worker höchstens einmal
-# in diesem Abstand, knapp unter dem Scale-down-Delay.
-GPU_WARMUP_INTERVAL = 25 * 60
+# Vorwärmen: ein GET /health weckt den Dienst (Modal skaliert von 0 auf 1), damit
+# der Kaltstart (~15–30 s) schon läuft, während der Nutzer das Erkennen-Modal
+# ausfüllt — statt erst beim Klick auf „Erkennen“. Jedes Wecken kostet mindestens
+# den Leerlauf (scaledown_window in gpu_service/modal_app.py, 120 s) GPU-Laufzeit;
+# danach hält jede Anfrage den Dienst ohnehin warm. Deshalb pro Worker höchstens
+# einmal in diesem Abstand, knapp unter dem Leerlauf. (Bei Verda waren es 25 min
+# bei 30 min Scale-down — wer den Leerlauf ändert, zieht diesen Wert mit.)
+GPU_WARMUP_INTERVAL = 90
 _gpu_warm_until = 0.0
 
 # Eigener PC als erste Wahl (gpu_service/ als Container, über Tailscale erreichbar,
@@ -155,7 +156,7 @@ def _ping_gpu_service():
 def _warm_up_worker():
     global _gpu_warm_until
     if _home_reachable():
-        # Der PC rechnet — Verda nicht wecken (kostet mindestens 30 min GPU), und den
+        # Der PC rechnet — den GPU-Dienst nicht wecken (kostet GPU-Laufzeit), und den
         # nächsten Weckruf nicht drosseln, falls der PC danach ausgeht
         _gpu_warm_until = 0.0
         return
@@ -166,7 +167,7 @@ def _warm_up_worker():
 def warm_up():
     """
     Weckt den GPU-Dienst im Hintergrund. True, wenn ein Weckruf losgeschickt wurde;
-    False lokal (ohne GPU-Dienst), wenn der eigene PC gerade läuft oder Verda ohnehin
+    False lokal (ohne GPU-Dienst), wenn der eigene PC gerade läuft oder der Dienst ohnehin
     noch warm ist.
     """
     global _gpu_warm_until
