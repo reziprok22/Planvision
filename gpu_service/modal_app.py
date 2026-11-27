@@ -40,7 +40,9 @@ app = modal.App('planli-gpu', image=image)
 
 
 @app.function(
-    gpu='T4',
+    # Liste = Rückfall: in der EU war die T4 am 27.11.2026 zeitweise nicht zu haben
+    # (Anfragen blieben minutenlang „Pending“). Modal nimmt den ersten freien Typ.
+    gpu=['T4', 'L4', 'A10G'],
     region='eu',                # Container in der EU (Aufpreis 1.15× für „breite“ Region)
     # Ohne routing_region liefen alle Anfragen erst über us-east (Virginia). Nur beim
     # ersten Deploy einer Funktion setzbar → deshalb heisst sie „api“ statt „web“.
