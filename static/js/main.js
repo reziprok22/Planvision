@@ -3354,9 +3354,12 @@ function updateDeleteButtonState() {
  * Calculate optimal position for text label based on annotation's REAL Fabric.js coordinates
  */
 function calculateLabelPosition(annotationObject) {
-  // Rectangle: top-left corner is the first vertex
+  // Rectangle: top-left corner is the first vertex. Absolut — in einer
+  // Mehrfachauswahl ist left/top relativ zur Auswahl (Typwechsel dort setzte das
+  // Text-Label sonst neben den Plan).
   if (annotationObject.type === 'rect') {
-    return { x: annotationObject.left, y: annotationObject.top };
+    const { left, top } = absoluteLeftTop(annotationObject);
+    return { x: left, y: top };
   }
 
   // Polygon: transform first point to absolute canvas coordinates

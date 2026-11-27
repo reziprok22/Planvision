@@ -943,7 +943,11 @@ export function applyLabelStyle(obj, label) {
     obj._origStrokeWidth = style.strokeWidth;
     delete style.strokeWidth;
   }
-  const center = obj.getCenterPoint();
+  // Relativ, nicht getCenterPoint(): setPositionByOrigin setzt left/top im
+  // Koordinatensystem des Elternteils. In einer Mehrfachauswahl (ActiveSelection)
+  // sind das Gruppen-Koordinaten — mit dem absoluten Mittelpunkt sprang die
+  // Annotation beim Typwechsel um die Lage der Auswahl weg (behoben 27.11.2026).
+  const center = obj.getRelativeCenterPoint();
   obj.set(style);
   obj.setPositionByOrigin(center, 'center', 'center');
   obj.setCoords();
