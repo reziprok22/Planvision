@@ -1,5 +1,6 @@
 """
-GPU-Dienst für die Kachel-Fenstererkennung (läuft als Container bei Verda Serverless).
+GPU-Dienst für die Kachel-Fenstererkennung (läuft bei Modal, siehe modal_app.py;
+das Dockerfile daneben baut denselben Dienst als Container, früher für Verda).
 
 Endpoints:
   GET  /health   → {"status": "ok"} erst, wenn das Modell geladen ist (Verda schickt
@@ -7,9 +8,9 @@ Endpoints:
   POST /predict  → Rumpf = Seitenbild als JPEG/PNG (roh, Content-Type egal),
                    Antwort = Boxen in Pixeln des Bildes
 
-Bei Verda prüft Verda den Bearer-Inference-Key vor dem Container. Läuft der Dienst
-woanders (eigener PC, siehe README Abschnitt 9), prüft er ihn selbst: mit gesetzter
-Umgebungsvariable SERVICE_KEY verlangen beide Endpoints `Authorization: Bearer <SERVICE_KEY>`.
+Den Schlüssel prüft der Dienst selbst: mit gesetzter Umgebungsvariable SERVICE_KEY
+(bei Modal aus dem Secret „planli-gpu“) verlangen beide Endpoints
+`Authorization: Bearer <SERVICE_KEY>`. (Bei Verda prüfte Verda den Key vor dem Container.)
 """
 import hmac
 import os

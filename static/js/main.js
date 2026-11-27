@@ -4896,8 +4896,10 @@ async function analyzeCurrentPage() {
   if (errorMessage) errorMessage.style.display = 'none';
   const detectionError = document.getElementById('detectionError');
   if (detectionError) detectionError.hidden = true;
-  // Warm antwortet der GPU-Dienst in ~2 s; dauert es länger, startet er meist gerade
-  // (Kaltstart ~30 s, ohne Image-Cache ~1:40 min) — dann sagen, dass das normal ist.
+  // Warm antwortet der GPU-Dienst in wenigen Sekunden; dauert es länger, startet er
+  // meist gerade (Kaltstart bei Modal ~6–30 s) — dann sagen, dass das normal ist.
+  // Hat Modal keine GPU frei, bricht der Server nach 90 s ab (GPU_SERVICE_TIMEOUT)
+  // und das Modal zeigt „Erkennung gerade nicht verfügbar“.
   const waitHint = document.getElementById('detectionWaitHint');
   const waitHintTimer = setTimeout(() => { if (waitHint) waitHint.hidden = false; }, 6000);
 

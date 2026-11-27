@@ -1,14 +1,37 @@
-# GPU-Dienst Fenstererkennung (Verda Serverless + eigener PC)
+# GPU-Dienst Fenstererkennung
 
-Kleiner FastAPI-Dienst um `ml/tiled_inference.py` (`TiledDetector`) mit dem Modell
-`fasterrcnn_model/v3_tiled.pth`. Das Modell wird **ins Image gebacken** — deshalb das
-Image nur in eine **private** Registry pushen (Verda Container Registry `vccr.io`, privat
-per Default).
+Kleiner FastAPI-Dienst (`app.py`) um `ml/tiled_inference.py` (`TiledDetector`) mit dem Modell
+`fasterrcnn_model/v3_tiled.pth`.
 
 - `GET /health` → `{"status": "ok"}` sobald das Modell geladen ist
 - `POST /predict?score_thr=0.05` → Rumpf = Seitenbild roh (JPEG/PNG),
   Antwort `{"boxes": [[x1,y1,x2,y2], …], "scores": […], "seconds": …, "device": "cuda"}`
   in Pixeln des geschickten Bildes
+- Mit gesetztem `SERVICE_KEY` verlangen beide `Authorization: Bearer <SERVICE_KEY>`
+
+## Produktion: Modal (seit 27.11.2026)
+
+`modal_app.py` verpackt den Dienst als Modal-Funktion (T4, Rückfall L4/A10G; Container in der
+EU, Eingang `eu-west`; 0–1 Container, 2 min Leerlauf). Einrichtung und Deploy stehen im Kopf
+von `modal_app.py`:
+
+```bash
+env/bin/modal deploy gpu_service/modal_app.py
+# URL https://reziprok22--planli-gpu-api.eu-west.modal.run = GPU_SERVICE_URL
+# SERVICE_KEY aus dem Secret „planli-gpu“ = GPU_SERVICE_KEY (lokal: ~/.config/planli/modal_key)
+```
+
+Gemessen: Kaltstart in Produktion ~6 s, beim Test 15–22 s bzw. 32 s auf dem A10-Rückfall
+(in der EU war die T4 zeitweise nicht frei); warm je nach Plangrösse < 1 s bis 15 s.
+Datenschutz laut Modal-Support: Request-Bodies bleiben in `eu-west` (auch > 2 MiB), App-Logs und
+Request-Header landen in den USA → keine Personendaten in URL, Header oder Logs.
+
+## Früher: Verda Serverless (15.10.–27.11.2026)
+
+Die Abschnitte unten beschreiben das Docker-Image und die Erfahrungen mit Verda. Das
+`Dockerfile` bleibt, falls der Dienst wieder als Container laufen soll (lokal oder bei einem
+europäischen Anbieter). Das Modell wird **ins Image gebacken**, deshalb das Image nur in
+eine **private** Registry pushen.
 
 Gemessen lokal (RTX 2070 Super): Seite 11 575 × 6623 px → 66 Fenster in ~15 s.
 Gemessen auf Verda (15.10.2026, `page_10.jpg`, 3603 × 2598 px, 133 Fenster): warm **2.0 s**
@@ -252,52 +275,3 @@ Import 2.7 s.
 
 Messen wie in Abschnitt 7 (in Verda auf `v4` umstellen → erster Start = Pull ohne Cache), Ergebnis
 oben in die Tabelle von Abschnitt 6.
-
-## 9. Eigener PC als erste Wahl, Verda als Rückfall (seit 26.10.2026)
-
-Derselbe Container (`v4`) läuft auf dem eigenen PC (Linux Mint, RTX 2070 Super). Planli fragt
-zuerst ihn, Verda nur, wenn er nicht antwortet (`model_handler.py`, `_predict_home`):
-- `GET /health` mit 3 s Timeout; erreichbar gilt 60 s, nicht erreichbar 5 min (pro Worker)
-- `POST /predict` mit 90 s Timeout (`GPU_HOME_TIMEOUT`); scheitert er → Verda, PC 5 min Pause
-- Vorwärmen weckt Verda nur, wenn der PC nicht antwortet (sonst kostet jeder Upload 30 min Verda)
-
-Der PC muss nur eingeschaltet sein, einloggen ist nicht nötig (Docker und Tailscale sind
-Systemdienste). **Standby/Ruhezustand ausschalten**, sonst ist er nach einer Weile weg.
-Während eines Trainings (`ml/train.py`, braucht die 8 GB VRAM) den Container stoppen
-(`docker stop planli-gpu`), Verda übernimmt automatisch; danach `docker start planli-gpu`.
-
-### Einrichtung PC (einmalig)
-
-1. NVIDIA Container Toolkit, damit Docker die GPU benutzen darf — Anleitung
-   https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html
-   (apt-Quelle hinzufügen, `sudo apt install nvidia-container-toolkit`), dann
-   `sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker`.
-   Test: `docker run --rm --gpus all vccr.io/<PROJECT_ID>/planli-fasterrcnn:v4 nvidia-smi`
-2. Tailscale: `curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up`
-   (im Browser anmelden). Die Tailscale-IP (`tailscale ip -4`, 100.x.y.z) ist die Adresse für
-   den Server. Kein Port am Router nötig.
-3. Schlüssel erzeugen (`openssl rand -hex 32`) und Container dauerhaft starten. Er lauscht nur
-   auf `127.0.0.1` (nicht im Heimnetz/Internet), ins Tailnet reicht ihn `tailscale serve` —
-   direkt an die Tailscale-IP binden scheitert beim Hochfahren, wenn Docker vor Tailscale startet:
-   ```bash
-   docker run -d --name planli-gpu --restart unless-stopped --gpus all \
-     -p 127.0.0.1:8000:8000 -e SERVICE_KEY=<SCHLÜSSEL> \
-     vccr.io/<PROJECT_ID>/planli-fasterrcnn:v4
-   sudo tailscale serve --bg --tcp 8000 tcp://localhost:8000
-   ```
-   Beides übersteht einen Neustart (`--restart unless-stopped` startet den Container nach jedem
-   Hochfahren, ausser er wurde von Hand gestoppt; `serve --bg` merkt sich Tailscale).
-   Prüfen vom Server aus: `curl -H 'Authorization: Bearer <SCHLÜSSEL>' http://<TAILSCALE-IP-PC>:8000/health`
-   → `"device":"cuda"`.
-
-### Einrichtung Server (einmalig)
-
-1. Tailscale wie oben auf dem Hetzner-Server, im selben Tailnet anmelden.
-2. In der systemd-Unit `planvision` unter `[Service]`:
-   `Environment=GPU_HOME_URL=http://<TAILSCALE-IP-PC>:8000` und
-   `Environment=GPU_HOME_KEY=<SCHLÜSSEL>`, dann
-   `sudo systemctl daemon-reload && sudo systemctl restart planvision`.
-3. Im Log (`journalctl -u planvision`) steht pro Erkennung „Eigener PC: …“ bzw. „GPU-Dienst: …“.
-
-Lokal getestet (26.10.2026, Container mit Schlüssel): ohne/falscher Schlüssel 401, Erkennung über
-den PC, PC aus → sofort Verda.
